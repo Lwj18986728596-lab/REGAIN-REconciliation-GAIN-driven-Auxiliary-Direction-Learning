@@ -1,0 +1,7 @@
+method,k,k_cap,k_effective,selected_on,search_gain,val_gain,test_gain,test_mae_all,test_mse_all,test_rmse_bottom,test_rmse_upper,test_rmse_all,test_rmse_series_mean,reported_subset_label,reported_subset_count,test_mae_reported,test_mse_reported,test_rmse_reported,test_rmse_reported_series_mean,accepted_steps,total_candidate_evals,runtime_s
+Base forecast (univariate all-series),0,0,0,base_forecast,0.000077,0.000316,0.000374,51.604939,5670.375425,,,,,,0,,,,,0,0,0.000000
+Natural-only reconciliation,0,0,0,baseline,0.000000,0.000000,0.000000,51.603930,5670.508848,,,,,,0,,,,,0,0,0.000000
+FLAP,1,1,1,val_gain,-98.860983,-89.140044,-153.158700,150.223543,61761.587862,,,,,,0,,,,,0,3,178.167969
+Random auxiliary directions,1,1,1,val_gain,-0.009725,0.039468,-0.018168,51.562422,5677.085804,,,,,,0,,,,,0,3,125.296668
+Regain-Stagewise,1,1,1,val_gain,0.046766,0.129428,0.025008,51.624831,5661.686758,,,,,,0,,,,,1,43,22973.932883
+Regain,1,1,1,val_gain,0.046766,0.129428,0.025008,51.624831,5661.686758,,,,,,0,,,,,1,46,26904.030235

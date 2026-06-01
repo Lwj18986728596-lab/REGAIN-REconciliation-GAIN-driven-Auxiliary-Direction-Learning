@@ -1,0 +1,9 @@
+dataset: beijingmultisite
+out_dir: outputs/beijingmultisite/seed_42
+seed: 42
+train_ratio: 0.70
+val_ratio: 0.10
+regain_k_values: [1, 2, 4, 6, 8]
+regain_compare_methods:
+  - RegainStagewise
+  - Regain
