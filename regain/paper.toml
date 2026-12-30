@@ -2,7 +2,20 @@
 seeds = [39, 40, 41, 42, 43, 44]
 k_values = [1, 2, 4, 6, 8]
 
+# Public commits that introduced the checkpoint weights and configurations.
+# The historical logs recorded model IDs but did not record Hub revisions.
+[checkpoints.chronos2]
+model_id = "amazon/chronos-2"
+revision = "95a9710e2596287d08352589f42634fa5abdf0a7"
+
+[checkpoints.timesfm25]
+model_id = "google/timesfm-2.5-200m-transformers"
+revision = "afa3be329c60a5914658fe0c1f8c48b4930a5cee"
+
 [search]
+# Original algorithm in a5ce337d. The first restart extends the preceding
+# search winner from the second budget onward. Other restarts draw fresh V.
+regain_rand_init = "warm"
 regain_restarts = 3
 regain_gaintr_stagewise_restarts = 8
 regain_gaintr_stagewise_outer_loops = 3

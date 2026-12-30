@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "Please cite the journal article below when using REGAIN."
+title: "REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning"
+type: software
+authors:
+  - family-names: Li
+    given-names: Weijia
+  - family-names: Hu
+    given-names: Shun
+  - family-names: Kang
+    given-names: Yanfei
+repository-code: "https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning"
+preferred-citation:
+  type: article
+  authors:
+    - family-names: Li
+      given-names: Weijia
+    - family-names: Hu
+      given-names: Shun
+    - family-names: Kang
+      given-names: Yanfei
+  title: "REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning"
+  journal: "Statistical Analysis and Data Mining: An ASA Data Science Journal"
+  volume: 19
+  issue: 6
+  start: e70119
+  year: 2026
+  doi: 10.1002/sam.70119
+  url: "https://doi.org/10.1002/sam.70119"

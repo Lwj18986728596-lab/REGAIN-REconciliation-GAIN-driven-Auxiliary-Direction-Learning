@@ -161,3 +161,27 @@ Use `--diagnostics` at launch for additional Tourism diagnostics. Plot per-seed 
 ```
 
 The adapter tests create tiny random checkpoints locally and check gradients. Each environment skips the other backend's test. The suite also checks the grid and CLI, the raw Beijing conversion, split counts, selection isolation, GLS predictions, resumption and aggregation. These tests do not measure pretrained forecast accuracy.
+
+## Citation
+
+If you use REGAIN in your research, please cite the [published article](https://doi.org/10.1002/sam.70119).
+
+```bibtex
+@article{li2026regain,
+  author  = {Li, Weijia and Hu, Shun and Kang, Yanfei},
+  title   = {{REGAIN}: {REconciliation} {GAIN}-Driven Auxiliary Direction Learning},
+  journal = {Statistical Analysis and Data Mining: An ASA Data Science Journal},
+  year    = {2026},
+  volume  = {19},
+  number  = {6},
+  pages   = {e70119},
+  doi     = {10.1002/sam.70119},
+  url     = {https://doi.org/10.1002/sam.70119}
+}
+```
+
+## License
+
+The [Beijing Multi-Site Air Quality dataset](https://doi.org/10.24432/C5RK5G) by S. Chen (2017), distributed by the UCI Machine Learning Repository, is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The daily PM2.5 table is derived from the hourly station observations as described in the [data notes](data/README.md).
+
+The Australian Tourism data and third-party model weights remain subject to their providers' terms.

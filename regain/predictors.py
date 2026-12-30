@@ -317,6 +317,7 @@ class Chronos2Predictor(nn.Module):
         torch_dtype="float32",
         local_files_only=False,
         series_mode="grouped",
+        revision=None,
     ):
         super().__init__()
         del seq_len
@@ -357,10 +358,13 @@ class Chronos2Predictor(nn.Module):
         self.series_mode = mode_aliases[series_mode_key]
 
         self.pred_len = int(pred_len)
-        resolved_model_id, resolved_local_files_only, requested_model_id = _resolve_chronos2_source(
-            model_id=model_id,
-            local_files_only=local_files_only,
-        )
+        if revision:
+            # A local mirror selected by its short name cannot establish a Hub revision.
+            resolved_model_id, resolved_local_files_only, requested_model_id = model_id, local_files_only, ""
+        else:
+            resolved_model_id, resolved_local_files_only, requested_model_id = _resolve_chronos2_source(
+                model_id=model_id, local_files_only=local_files_only,
+            )
         if requested_model_id and resolved_model_id != requested_model_id:
             warnings.warn(
                 "Chronos-2 local checkpoint detected; loading from local path "
@@ -371,6 +375,7 @@ class Chronos2Predictor(nn.Module):
             resolved_model_id,
             dtype=torch_dtype_value,
             local_files_only=bool(resolved_local_files_only),
+            revision=revision,
         )
         self.output_patch_size = int(self.model.chronos_config.output_patch_size)
         self.num_output_patches = max(1, int(math.ceil(self.pred_len / float(self.output_patch_size))))
@@ -521,6 +526,7 @@ class TimesFM25Predictor(_FoundationPredictorBase):
         forecast_context_len=None,
         batch_size=64,
         backend="auto",
+        revision=None,
     ):
         super().__init__(pred_len=pred_len)
         del seq_len
@@ -545,7 +551,7 @@ class TimesFM25Predictor(_FoundationPredictorBase):
                 from timesfm.timesfm_2p5 import timesfm_2p5_torch
                 from huggingface_hub import hf_hub_download
 
-                load_kwargs = {}
+                load_kwargs = {"revision": revision}
                 if bool(local_files_only):
                     load_kwargs["local_files_only"] = True
                 model_cls = timesfm_2p5_torch.TimesFM_2p5_200M_torch
@@ -577,6 +583,7 @@ class TimesFM25Predictor(_FoundationPredictorBase):
             torch_dtype_value = _resolve_torch_dtype(torch_dtype, "timesfm25_torch_dtype")
             self.model = TimesFm2_5ModelForPrediction.from_pretrained(
                 model_id,
+                revision=revision,
                 dtype=torch_dtype_value,
                 local_files_only=bool(local_files_only),
             )
@@ -834,6 +841,7 @@ def build_predictor(args, name, seq_len, pred_len, n_series, individual=True):
             torch_dtype=getattr(args, "chronos2_torch_dtype", "float32"),
             local_files_only=getattr(args, "chronos2_local_files_only", False),
             series_mode=getattr(args, "chronos2_series_mode", "grouped"),
+            revision=getattr(args, "chronos2_revision", None),
         )
     if predictor_key == "TIREX":
         return TiRexPredictor(
@@ -855,6 +863,7 @@ def build_predictor(args, name, seq_len, pred_len, n_series, individual=True):
             forecast_context_len=getattr(args, "timesfm25_forecast_context_len", None),
             batch_size=getattr(args, "timesfm25_batch_size", 64),
             backend=getattr(args, "timesfm25_backend", "auto"),
+            revision=getattr(args, "timesfm25_revision", None),
         )
     if predictor_key == "MOIRAI2":
         return Moirai2Predictor(

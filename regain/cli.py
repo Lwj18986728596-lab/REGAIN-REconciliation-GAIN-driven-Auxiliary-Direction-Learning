@@ -48,12 +48,17 @@ def build_regain_parser():
     )
 
     model_group = parser.add_argument_group("Predictor")
-    model_group.add_argument("--predictor", choices=["Chronos2", "TimesFM", "DLinear", "MLP", "GRU"], default="Chronos2")
+    model_group.add_argument(
+        "--predictor", choices=["Chronos2", "TimesFM", "DLinear", "MLP", "GRU"], default="Chronos2",
+        help="Use Chronos2 or TimesFM for REGAIN. DLinear, MLP and GRU are untrained baseline-only options.",
+    )
     model_group.add_argument("--seq_len", type=int, default=None)
     model_group.add_argument("--pred_len", type=int, default=None)
     model_group.add_argument("--kernel_size", type=int, default=None)
     model_group.add_argument("--batch_size", type=int, default=32)
     model_group.add_argument("--dropout", type=float, default=0.15)
+    model_group.add_argument("--chronos2_revision", help="Commit SHA for the Chronos-2 Hub checkpoint.")
+    model_group.add_argument("--timesfm25_revision", help="Commit SHA for the TimesFM Hub checkpoint.")
     model_group.add_argument("--chronos2_model_id", default="amazon/chronos-2")
     model_group.add_argument(
         "--chronos2_torch_dtype",
@@ -118,6 +123,11 @@ def build_regain_parser():
 
     regain_group = parser.add_argument_group("Regain")
     regain_group.add_argument("--regain_k_values", "--k_values", dest="regain_k_values", default="1,2,4,6,8")
+    regain_group.add_argument(
+        "--regain_rand_init", choices=["warm", "independent"], default="warm",
+        help="RAND uses the previous search winner for restart 0 after the first budget. "
+             "Choose independent for separate random draws at every budget.",
+    )
     regain_group.add_argument("--regain_restarts", dest="regain_restarts", type=int, default=3)
     regain_group.add_argument("--regain_max_iter", dest="regain_max_iter", type=int, default=15)
     regain_group.add_argument("--regain_basis_dim", dest="regain_basis_dim", type=int, default=8)

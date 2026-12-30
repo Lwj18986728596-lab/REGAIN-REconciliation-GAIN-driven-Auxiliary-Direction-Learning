@@ -66,6 +66,44 @@ class ReproduceTest(unittest.TestCase):
                     methods.append("MinTShrinkage")
                 self.assertCountEqual(args.regain_compare_methods, methods)
 
+    def test_checkpoint_revisions_and_rand_protocol(self):
+        for job in self.jobs("--seeds", "42"):
+            args = child_args(job["command"])
+            key = "chronos2" if job["predictor"] == "Chronos2" else "timesfm25"
+            self.assertEqual(job["revision"], getattr(args, key + "_revision"))
+            self.assertRegex(job["revision"], r"^[a-f0-9]{40}$")
+            self.assertEqual(args.regain_rand_init, "warm")
+        job, = self.jobs("--dataset", "tourism", "--backend", "timesfm", "--seeds", "40",
+                         "--rand-init", "independent", "--timesfm-revision", "f" * 40)
+        args = child_args(job["command"])
+        self.assertEqual(args.regain_rand_init, "independent")
+        self.assertEqual(args.timesfm25_revision, "f" * 40)
+        with self.assertRaisesRegex(ValueError, "full Hub commit"):
+            self.jobs("--timesfm-revision", "main")
+        with self.assertRaisesRegex(ValueError, "full Hub commit"):
+            self.jobs("--chronos-model", "other/checkpoint")
+
+    def test_resume_rejects_replaced_weights_at_same_path(self):
+        folder = self.output.parent / "local weights"
+        folder.mkdir()
+        (folder / "config.json").write_text("{}", encoding="utf-8")
+        weights = folder / "model.safetensors"
+        weights.write_bytes(b"original")
+        argv = ["--output", str(self.output), "--backend", "chronos2", "--chronos-model", str(folder),
+                "--chronos-python", sys.executable, "--dataset", "tourism", "--mode", "series", "--smoke"]
+        with patch.object(reproduce.subprocess, "run", side_effect=RuntimeError("interrupted")) as launch, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                reproduce.main(argv)
+            original = (self.output / "manifest.json").read_bytes()
+            self.assertIsNone(json.loads(original)["jobs"][0]["revision"])
+            weights.write_bytes(b"modified")
+            with self.assertRaises(SystemExit):
+                reproduce.main([*argv, "--resume"])
+            self.assertIn("checkpoint weights", err.getvalue())
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(original, (self.output / "manifest.json").read_bytes())
+
     def test_table1_on_bundled_data(self):
         jobs = self.jobs("--backend", "timesfm", "--seeds", "39", "--device", "cpu")
         self.assertEqual(len(jobs), 2)

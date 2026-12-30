@@ -5,9 +5,11 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-
-def tangent_dimension(n_bottom, k):
-    return int(n_bottom * k - (k * (k + 1)) // 2)
+from .baselines import run_flap_sweep, run_random_sweep, run_random_u
+from .geometry import (
+    combine_basis_step, fro_inner, proj_tangent, qr_retr, random_stiefel,
+    sample_ball_vector, tangent_dimension, warm_start_stiefel,
+)
 
 
 def sample_cov(matrix):
@@ -254,81 +256,6 @@ def gls_inverse(precision):
     """Apply the paper's trace-scaled ridge even when the matrix is SPD."""
     ridge = 1e-6 * torch.trace(precision) / precision.shape[0]
     return stable_spd_inverse(precision + ridge * _eye_like(precision))
-
-
-def proj_tangent(v_matrix, z_matrix):
-    sym = 0.5 * (v_matrix.T @ z_matrix + z_matrix.T @ v_matrix)
-    return z_matrix - v_matrix @ sym
-
-
-def qr_retr(v_matrix, delta):
-    q_matrix, r_matrix = torch.linalg.qr(v_matrix + delta, mode="reduced")
-    if r_matrix.numel():
-        signs = torch.sign(torch.diag(r_matrix))
-        signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-        q_matrix = q_matrix @ torch.diag(signs)
-    return q_matrix
-
-
-def random_stiefel(n_bottom, k, device, dtype, generator=None):
-    q_matrix, r_matrix = torch.linalg.qr(
-        torch.randn((int(n_bottom), int(k)), device=device, dtype=dtype, generator=generator),
-        mode="reduced",
-    )
-    if r_matrix.numel():
-        signs = torch.sign(torch.diag(r_matrix))
-        signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-        q_matrix = q_matrix @ torch.diag(signs)
-    return q_matrix
-
-
-def warm_start_stiefel(previous_v, k, generator=None):
-    if previous_v is None:
-        raise ValueError("warm_start_stiefel requires a previous V matrix.")
-    n_bottom = int(previous_v.shape[0])
-    target_k = int(k)
-    device = previous_v.device
-    dtype = previous_v.dtype
-    if previous_v.shape[1] >= target_k:
-        truncated = previous_v[:, :target_k]
-        return qr_retr(truncated, torch.zeros_like(truncated))
-
-    current = previous_v
-    while current.shape[1] < target_k:
-        candidate = torch.randn((n_bottom, 1), device=device, dtype=dtype, generator=generator)
-        candidate = candidate - current @ (current.T @ candidate)
-        norm = torch.norm(candidate)
-        if norm <= 1e-10:
-            continue
-        current = torch.cat([current, candidate / norm], dim=1)
-    return qr_retr(current, torch.zeros_like(current))
-
-
-def fro_inner(left, right):
-    return float(torch.sum(left * right).item())
-
-
-def combine_basis_step(basis, alpha):
-    if not basis:
-        raise ValueError("combine_basis_step requires at least one basis direction.")
-    delta = torch.zeros_like(basis[0])
-    for index, direction in enumerate(basis):
-        delta = delta + alpha[index] * direction
-    return delta
-
-
-def sample_ball_vector(dim, radius, device, dtype, generator=None):
-    dim = int(dim)
-    if dim <= 0:
-        return torch.zeros(0, dtype=dtype, device=device)
-    direction = torch.randn((dim,), device=device, dtype=dtype, generator=generator)
-    direction_norm = torch.norm(direction)
-    if direction_norm <= 1e-12:
-        direction = torch.ones((dim,), device=device, dtype=dtype)
-        direction_norm = torch.norm(direction)
-    direction = direction / direction_norm
-    scale = float(torch.rand(1, device=device, dtype=dtype, generator=generator).item()) ** (1.0 / float(dim))
-    return direction * (float(radius) * scale)
 
 
 def _weighted_quadratic_loss(diff_matrix, q_matrix):
@@ -1644,13 +1571,16 @@ def _stack_direction(base_v, direction):
 def _random_orthogonal_direction(base_v, n_bottom, device, dtype, generator=None):
     if base_v is None:
         base_v = _empty_stiefel(n_bottom, device=device, dtype=dtype)
-    while True:
+    if base_v.shape[1] >= int(n_bottom):
+        raise ValueError("No orthogonal directions remain in this dimension.")
+    for _ in range(32):
         direction = torch.randn((int(n_bottom), 1), device=device, dtype=dtype, generator=generator)
         if base_v.numel():
             direction = direction - base_v @ (base_v.T @ direction)
         norm = torch.norm(direction)
         if norm > 1e-10:
             return direction / norm
+    raise RuntimeError("Could not sample an orthogonal direction.")
 
 
 def _normalize_stagewise_direction(base_v, direction, generator=None):
@@ -1923,7 +1853,7 @@ def run_direct_gain_sweep(
 ):
     all_traces = []
     per_k_records = []
-    method_start = time.time()
+    method_start = time.perf_counter()
     baseline_search = problem.baseline["search"]
     baseline_val = problem.baseline["val"]
     baseline_test = problem.baseline["test"]
@@ -1936,6 +1866,9 @@ def run_direct_gain_sweep(
                 continue
 
     for k_cap in [int(value) for value in k_values]:
+        if not 0 <= k_cap <= problem.n_bottom:
+            raise ValueError(f"Budget {k_cap} must be between 0 and {problem.n_bottom}.")
+        budget_start = time.perf_counter()
         print(f"    [{method_label}] k={int(k_cap)} start")
         warm_start = warm_start_by_k.get(int(k_cap))
         if warm_start is not None:
@@ -2098,7 +2031,7 @@ def run_direct_gain_sweep(
                 "test_eval": final_test_eval,
                 "accepted_steps": int(stagewise_accepts + joint_result["accepted_steps"]),
                 "total_candidate_evals": int(total_candidate_evals),
-                "runtime_s": float(time.time() - method_start),
+                "runtime_s": float(time.perf_counter() - budget_start),
             }
         )
         print(
@@ -2115,7 +2048,7 @@ def run_direct_gain_sweep(
     selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
     selected["trace"] = all_traces
     selected["per_k"] = per_k_records
-    selected["runtime_s"] = float(time.time() - method_start)
+    selected["runtime_s"] = float(time.perf_counter() - method_start)
     return selected
 
 
@@ -2333,12 +2266,15 @@ def run_predictability_sweep(
 ):
     all_traces = []
     per_k_records = []
-    method_start = time.time()
+    method_start = time.perf_counter()
     baseline_search = problem.baseline["search"]
     baseline_val = problem.baseline["val"]
     baseline_test = problem.baseline["test"]
 
     for k_cap in [int(value) for value in k_values]:
+        if not 0 <= k_cap <= problem.n_bottom:
+            raise ValueError(f"Budget {k_cap} must be between 0 and {problem.n_bottom}.")
+        budget_start = time.perf_counter()
         current_v = _empty_stiefel(problem.n_bottom, device=problem.device, dtype=problem.dtype)
         total_candidate_evals = 0
         stagewise_accepts = 0
@@ -2439,7 +2375,7 @@ def run_predictability_sweep(
                 "test_eval": final_test_eval,
                 "accepted_steps": int(stagewise_accepts + joint_result["accepted_steps"]),
                 "total_candidate_evals": int(total_candidate_evals),
-                "runtime_s": float(time.time() - method_start),
+                "runtime_s": float(time.perf_counter() - budget_start),
             }
         )
 
@@ -2448,7 +2384,7 @@ def run_predictability_sweep(
     selected["selected_on"] = "val_gain"
     selected["trace"] = all_traces
     selected["per_k"] = per_k_records
-    selected["runtime_s"] = float(time.time() - method_start)
+    selected["runtime_s"] = float(time.perf_counter() - method_start)
     return selected
 
 
@@ -2559,112 +2495,6 @@ def _should_stop(delta, delta_min, n_reject, accepted_gains):
     return False
 
 
-def run_random_u(problem, v0):
-    fixed_stats = problem.estimate_augmented_stats(v_matrix=v0, split_name="cov")
-    search_eval = problem.evaluate_candidate_with_fixed_stats(
-        "search",
-        fixed_stats=fixed_stats,
-        v_matrix=v0,
-    )
-    return {
-        "V": v0.clone(),
-        "stats": fixed_stats,
-        "search_eval": search_eval,
-        "accepted_steps": 0,
-        "total_candidate_evals": 1,
-        "trace": [],
-    }
-
-
-def run_flap_sweep(problem, k_values, pca_split="cov"):
-    requested_k = [int(value) for value in k_values]
-    method_start = time.time()
-    per_k_records = []
-
-    if requested_k:
-        flap_basis = problem.build_flap_basis(max(requested_k), split_name=pca_split)
-        max_effective = int(flap_basis["k"])
-        full_u = flap_basis["U"]
-        full_phi = flap_basis["Phi"]
-    else:
-        max_effective = 0
-        full_u = None
-        full_phi = None
-
-    for k_cap in requested_k:
-        k_effective = min(int(max(0, k_cap)), max_effective)
-        if k_effective <= 0 or full_u is None or full_phi is None:
-            u_matrix = None
-            phi_matrix = None
-            search_eval = problem.baseline["search"]
-            val_eval = problem.baseline["val"]
-            test_eval = problem.baseline["test"]
-            total_candidate_evals = 0
-        else:
-            u_matrix = full_u[:, :k_effective].detach().clone()
-            phi_matrix = full_phi[:k_effective, :].detach().clone()
-            # Appendix B.3 maps the PCA span back through S, then normalizes
-            # it in the same whitened geometry as all other auxiliary methods.
-            whitened = torch.linalg.solve(problem.d_inv_half, u_matrix)
-            v_matrix = qr_retr(whitened, torch.zeros_like(whitened))
-            u_matrix = problem.d_inv_half @ v_matrix
-            fixed_stats = problem.estimate_augmented_stats(u_matrix=u_matrix, split_name="cov")
-            search_eval, val_eval, test_eval = (
-                problem.evaluate_candidate_with_fixed_stats(split, fixed_stats=fixed_stats, u_matrix=u_matrix)
-                for split in ("search", "val", "test")
-            )
-            total_candidate_evals = 3
-
-        per_k_records.append(
-            {
-                "method": "FLAP",
-                "k": int(k_cap),
-                "k_cap": int(k_cap),
-                "k_effective": int(k_effective),
-                "V": v_matrix if u_matrix is not None else None,
-                "U": u_matrix,
-                "Phi": phi_matrix,
-                "search_eval": search_eval,
-                "val_eval": val_eval,
-                "test_eval": test_eval,
-                "accepted_steps": 0,
-                "total_candidate_evals": int(total_candidate_evals),
-                "runtime_s": float(time.time() - method_start),
-            }
-        )
-
-    if not per_k_records:
-        baseline_search = problem.baseline["search"]
-        baseline_val = problem.baseline["val"]
-        baseline_test = problem.baseline["test"]
-        return {
-            "method": "FLAP",
-            "k": 0,
-            "k_cap": 0,
-            "k_effective": 0,
-            "V": None,
-            "U": None,
-            "Phi": None,
-            "search_eval": baseline_search,
-            "val_eval": baseline_val,
-            "test_eval": baseline_test,
-            "accepted_steps": 0,
-            "total_candidate_evals": 0,
-            "selected_on": "val_gain",
-            "trace": [],
-            "per_k": [],
-            "runtime_s": float(time.time() - method_start),
-        }
-
-    selected = dict(max(per_k_records, key=lambda item: item["val_eval"]["G_emp"]))
-    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
-    selected["selected_on"] = "val_gain"
-    selected["trace"] = []
-    selected["per_k"] = per_k_records
-    selected["runtime_s"] = float(time.time() - method_start)
-    return selected
-
-
 def run_method_sweep(problem, method_name, k_values, restarts, max_iter, basis_dim, seed=42, **kwargs):
     method_token = (
         str(method_name).strip().upper().replace("-", "").replace("_", "").replace(" ", "")
@@ -2744,74 +2574,7 @@ def run_method_sweep(problem, method_name, k_values, restarts, max_iter, basis_d
             method_label="Predictability-based auxiliary selection",
         )
 
-    if method_token != "RANDOMU":
-        raise ValueError(f"Unsupported sweep method: {method_name}")
-
-    all_traces = []
-    per_k_records = []
-    previous_best_v = None
-    method_start = time.time()
-    display_label = "Random auxiliary directions"
-
-    for k in [int(value) for value in k_values]:
-        tangent_dim = tangent_dimension(problem.n_bottom, k)
-        effective_basis_dim = min(int(basis_dim), tangent_dim)
-        restart_results = []
-        for restart_idx in range(int(restarts)):
-            generator = torch.Generator(device=problem.device)
-            generator.manual_seed(int(seed) + 1000 * int(k) + int(restart_idx))
-            if restart_idx == 0 and previous_best_v is not None:
-                v0 = warm_start_stiefel(previous_best_v, k, generator=generator)
-                init_type = "warm"
-            else:
-                v0 = random_stiefel(problem.n_bottom, k, device=problem.device, dtype=problem.dtype, generator=generator)
-                init_type = "random"
-
-            result = run_random_u(problem, v0)
-
-            for row in result["trace"]:
-                row.update(
-                    {
-                        "method": display_label,
-                        "k": int(k),
-                        "restart": int(restart_idx),
-                        "init": init_type,
-                    }
-                )
-            all_traces.extend(result["trace"])
-            restart_results.append(result)
-
-        best_restart = max(restart_results, key=lambda item: item["search_eval"]["G_emp"])
-        previous_best_v = best_restart["V"]
-        val_eval = problem.evaluate_candidate_with_fixed_stats(
-            "val",
-            fixed_stats=best_restart["stats"],
-            v_matrix=best_restart["V"],
-        )
-        test_eval = problem.evaluate_candidate_with_fixed_stats(
-            "test",
-            fixed_stats=best_restart["stats"],
-            v_matrix=best_restart["V"],
-        )
-        per_k_records.append(
-            {
-                "method": display_label,
-                "k": int(k),
-                "V": best_restart["V"],
-                "U": problem.d_inv_half @ best_restart["V"],
-                "search_eval": best_restart["search_eval"],
-                "val_eval": val_eval,
-                "test_eval": test_eval,
-                "accepted_steps": int(best_restart["accepted_steps"]),
-                "total_candidate_evals": int(sum(item["total_candidate_evals"] for item in restart_results)),
-                "runtime_s": float(time.time() - method_start),
-            }
-        )
-
-    selected = dict(max(per_k_records, key=lambda item: item["val_eval"]["G_emp"]))
-    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
-    selected["selected_on"] = "val_gain"
-    selected["trace"] = all_traces
-    selected["per_k"] = per_k_records
-    selected["runtime_s"] = float(time.time() - method_start)
-    return selected
+    return run_random_sweep(
+        problem, k_values, restarts, seed=seed,
+        initialization=kwargs.get("rand_init", "warm"),
+    )

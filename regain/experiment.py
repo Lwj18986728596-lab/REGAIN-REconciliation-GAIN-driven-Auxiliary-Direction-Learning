@@ -753,6 +753,25 @@ class ExpRegain:
         selected["runtime_s"] = float(time.perf_counter() - method_start)
         return selected
 
+    @staticmethod
+    def _include_stagewise_cost(selection, stage):
+        """Charge a reused stagewise sweep once, retaining the measured JR increment."""
+        if stage is None:
+            return  # A standalone JR sweep already includes direction search.
+
+        def include_cost(record, shared):
+            record["incremental_runtime_s"] = record["runtime_s"]
+            record["incremental_candidate_evals"] = record["total_candidate_evals"]
+            record["runtime_s"] += shared["runtime_s"]
+            record["total_candidate_evals"] += shared["total_candidate_evals"]
+
+        selection["incremental_wall_time_s"] = selection["wall_time_s"]
+        selection["wall_time_s"] += stage["wall_time_s"]
+        include_cost(selection, stage)
+        stage_by_k = {record["k"]: record for record in stage["per_k"]}
+        for record in selection["per_k"]:
+            include_cost(record, stage_by_k[record["k"]])
+
     def _build_efficiency_rows(self, dataset, summary_rows, trace_rows, method_selections):
         trace_frame = pd.DataFrame(trace_rows)
         rows = []
@@ -761,7 +780,11 @@ class ExpRegain:
             selection = method_selections.get(method, {})
             method_trace = pd.DataFrame()
             if not trace_frame.empty and "method" in trace_frame.columns:
-                method_trace = trace_frame[trace_frame["method"] == method]
+                # Attribute the shared search without duplicating rows in the trace CSV.
+                methods = [method]
+                if "incremental_wall_time_s" in selection:
+                    methods.append("Regain-Stagewise")
+                method_trace = trace_frame[trace_frame["method"].isin(methods)]
 
             phase_counts = {}
             accepted_by_phase = {}
@@ -803,6 +826,8 @@ class ExpRegain:
                     "selected_on": summary.get("selected_on", ""),
                     "runtime_s": runtime_s,
                     "algorithm_runtime_s": float(summary.get("runtime_s", 0.0)),
+                    "incremental_runtime_s": selection.get("incremental_wall_time_s"),
+                    "incremental_candidate_evals": summary.get("incremental_candidate_evals"),
                     "total_candidate_evals": candidate_evals,
                     "accepted_steps": int(summary.get("accepted_steps", 0)),
                     "trace_rows": int(len(method_trace)),
@@ -848,6 +873,8 @@ class ExpRegain:
         reported_subset_label=None,
         reported_channel_names=None,
         reported_channel_indices=None,
+        incremental_runtime_s=None,
+        incremental_candidate_evals=None,
     ):
         if k_cap is None:
             k_cap = k_value
@@ -901,6 +928,8 @@ class ExpRegain:
             "accepted_steps": int(accepted_steps),
             "total_candidate_evals": int(total_candidate_evals),
             "runtime_s": float(runtime_s),
+            "incremental_runtime_s": incremental_runtime_s,
+            "incremental_candidate_evals": incremental_candidate_evals,
         }
         per_series_mae = np.asarray(eval_test["rmse"].get("per_series_mae", []), dtype=np.float64)
         per_series_mse = np.asarray(eval_test["rmse"].get("per_series_mse", []), dtype=np.float64)
@@ -1548,6 +1577,9 @@ class ExpRegain:
 
     def run(self, dataset):
         bundle = self._prepare_bundle(dataset)
+        n_bottom = int(bundle.meta["n"])
+        if any(k > n_bottom for k in self.args.regain_k_values):
+            raise ValueError(f"Direction budgets cannot exceed the {n_bottom} bottom series in {dataset}.")
         full_bottom_orig = np.concatenate(
             [
                 denormalize_bottom(bundle.train, bundle.norm_stats),
@@ -1887,6 +1919,7 @@ class ExpRegain:
             method_wall_start = time.perf_counter()
             stage = method_selections.get("Regain-Stagewise") if method_name == "Regain" else None
             selection = run_method_sweep(
+                rand_init=getattr(self.args, "regain_rand_init", "warm"),
                 direct_gain_warm_start_per_k=stage["per_k"] if stage else None,
                 joint_inner_steps=self.args.regain_joint_inner_steps,
                 problem=problem,
@@ -1912,6 +1945,7 @@ class ExpRegain:
             )
             self._sync_device()
             selection["wall_time_s"] = float(time.perf_counter() - method_wall_start)
+            self._include_stagewise_cost(selection, stage)
             selection["gpu_memory"] = self._gpu_memory_snapshot()
             selection["used_math_sdpa"] = int(bool(getattr(forecaster, "used_math_sdpa", False)))
             selected_models[method_name] = selection
@@ -1928,6 +1962,8 @@ class ExpRegain:
                     accepted_steps=selection["accepted_steps"],
                     total_candidate_evals=selection["total_candidate_evals"],
                     runtime_s=selection["runtime_s"],
+                    incremental_runtime_s=selection.get("incremental_runtime_s"),
+                    incremental_candidate_evals=selection.get("incremental_candidate_evals"),
                     k_cap=selection.get("k_cap", selection["k"]),
                     k_effective=selection.get("k_effective", selection["k"]),
                     has_observed_upper=has_observed_upper,
@@ -1948,6 +1984,8 @@ class ExpRegain:
                         accepted_steps=per_k["accepted_steps"],
                         total_candidate_evals=per_k["total_candidate_evals"],
                         runtime_s=per_k["runtime_s"],
+                        incremental_runtime_s=per_k.get("incremental_runtime_s"),
+                        incremental_candidate_evals=per_k.get("incremental_candidate_evals"),
                         k_cap=per_k.get("k_cap", per_k["k"]),
                         k_effective=per_k.get("k_effective", per_k["k"]),
                         has_observed_upper=has_observed_upper,
@@ -2019,6 +2057,8 @@ class ExpRegain:
             "accepted_steps",
             "total_candidate_evals",
             "runtime_s",
+            "incremental_runtime_s",
+            "incremental_candidate_evals",
         ]
         efficiency_rows = self._build_efficiency_rows(dataset, summary_rows, trace_rows, method_selections)
         efficiency_columns = [
@@ -2032,6 +2072,8 @@ class ExpRegain:
             "selected_on",
             "runtime_s",
             "algorithm_runtime_s",
+            "incremental_runtime_s",
+            "incremental_candidate_evals",
             "total_candidate_evals",
             "accepted_steps",
             "trace_rows",

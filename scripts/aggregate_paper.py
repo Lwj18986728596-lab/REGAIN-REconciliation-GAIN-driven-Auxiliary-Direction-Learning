@@ -66,15 +66,20 @@ def _jobs(root):
             mode = "chronos2_series_mode" if predictor == "Chronos2" else "timesfm25_backend"
             expected = dict(dataset=dataset, predictor=predictor, seed=seed, regain_k_values=budgets)
             expected[mode] = variant
+            backend = "chronos2_" if predictor == "Chronos2" else "timesfm25_"
+            for field in ("model_id", "revision", "rand_init"):
+                if field in job:
+                    key = "regain_rand_init" if field == "rand_init" else backend + field
+                    expected[key] = job[field]
             if any(config.get(k) != v for k, v in expected.items()):
                 raise ValueError(f"Configuration disagrees with manifest at {config_path}")
-            backend = "chronos2_" if predictor == "Chronos2" else "timesfm25_"
             protocol = {
                 key: value for key, value in config.items()
                 if key.startswith(("regain_gaintr_", "regain_val_block_", "regain_split_"))
                 or key in {"seq_len", "pred_len", "split_layout", "regain_restarts", "regain_joint_inner_steps",
                            "train_ratio", "val_ratio", "data_normalization", "regain_compare_methods",
-                           backend + "model_id", backend + "torch_dtype"}
+                           "regain_rand_init", backend + "model_id", backend + "torch_dtype",
+                           backend + "revision"}
             }
         group = identity[:3]
         if protocols.setdefault(group, protocol) != protocol:

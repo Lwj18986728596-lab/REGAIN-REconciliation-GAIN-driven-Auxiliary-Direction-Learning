@@ -5,11 +5,13 @@ import os
 def main():
     from regain.cli import build_regain_parser, parse_csv_ints, parse_csv_strings, resolve_splits
     from regain.runtime import prepare_run_artifacts, tee_output
+    from regain.protocol import pin_default_checkpoint
 
     parser = build_regain_parser()
     args = parser.parse_args()
     try:
         resolve_splits(args)
+        pin_default_checkpoint(args)
     except ValueError as error:
         parser.error(str(error))
     args.regain_k_values = parse_csv_ints(args.regain_k_values)

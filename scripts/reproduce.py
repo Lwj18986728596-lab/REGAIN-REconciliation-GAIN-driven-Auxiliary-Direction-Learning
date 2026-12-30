@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,6 +31,8 @@ def parser():
     p.add_argument("--backend", choices=["all", "chronos2", "timesfm"], default="all")
     p.add_argument("--mode", choices=["both", "series", "grouped"], default="both",
                    help="Restrict the Chronos-2 settings.")
+    p.add_argument("--rand-init", choices=["warm", "independent"],
+                   help="Change RAND initialization. The original sweep uses warm starts.")
     p.add_argument("--seeds", type=int, nargs="+")
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--gpus", type=int, nargs="+", help="One concurrent worker per CUDA device ID.")
@@ -37,6 +40,8 @@ def parser():
     p.add_argument("--timesfm-python", default=default_python("timesfm"))
     p.add_argument("--chronos-model", default="amazon/chronos-2")
     p.add_argument("--timesfm-model", default="google/timesfm-2.5-200m-transformers")
+    p.add_argument("--chronos-revision", help="Full Hub commit SHA when overriding the Chronos-2 checkpoint.")
+    p.add_argument("--timesfm-revision", help="Full Hub commit SHA when overriding the TimesFM checkpoint.")
     p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--output", type=Path)
     p.add_argument("--dry-run", action="store_true", help="Print commands without writing files or loading weights.")
@@ -46,9 +51,41 @@ def parser():
     return p
 
 
-def model_id(value):
-    path = Path(value).expanduser()
-    return str(path.resolve()) if path.exists() else value
+def checkpoint_options(cfg, key, model, revision):
+    """Use the same immutable Hub snapshot across jobs or an explicit local folder."""
+    path = Path(model).expanduser()
+    if not path.is_absolute() and not path.exists() and (ROOT / path).is_dir():
+        path = ROOT / path
+    if path.is_dir():
+        if revision:
+            raise ValueError("Local checkpoints cannot have a Hub revision.")
+        return {key + "_model_id": str(path.resolve())}
+    ref = cfg["checkpoints"][key]
+    if not revision and model == ref["model_id"]:
+        revision = ref["revision"]
+    if not revision or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        flag = "--chronos-revision" if key == "chronos2" else "--timesfm-revision"
+        raise ValueError(f"Supply a local directory or set {flag} to the full Hub commit SHA for {model}.")
+    return {key + "_model_id": model, key + "_revision": revision.lower()}
+
+
+def local_checkpoint_hashes(jobs):
+    # Only explicit local snapshots need a content fingerprint. Hub jobs carry a commit ID.
+    hashes = {}
+    for job in jobs:
+        folder = Path(job["model_id"])
+        if not folder.is_absolute() or str(folder) in hashes:
+            continue
+        digests = {}
+        for path in sorted(folder.rglob("*")):
+            if path.suffix not in {".json", ".safetensors", ".bin", ".pt", ".pth"} or not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                digests[str(path.relative_to(folder))] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if "config.json" not in digests or not any(not name.endswith(".json") for name in digests):
+            raise ValueError(f"Missing configuration or weights in {folder}")
+        hashes[str(folder)] = digests
+    return hashes
 
 
 def build_jobs(args, output):
@@ -62,6 +99,8 @@ def build_jobs(args, output):
         raise ValueError("--gpus requires distinct nonnegative CUDA device IDs and --device cuda.")
     budgets = [1] if args.smoke else cfg["k_values"]
     search = cfg["search"].copy()
+    if args.rand_init is not None:
+        search["regain_rand_init"] = args.rand_init
     if args.smoke:
         for key in ("regain_restarts", "regain_gaintr_stagewise_restarts",
                     "regain_gaintr_stagewise_outer_loops", "regain_gaintr_stagewise_inner_steps",
@@ -69,18 +108,21 @@ def build_jobs(args, output):
             search[key] = 1
     settings = []
     if args.backend in ("all", "chronos2"):
+        snapshot = checkpoint_options(cfg, "chronos2", args.chronos_model, args.chronos_revision)
         for mode in (["series", "grouped"] if args.mode == "both" else [args.mode]):
             settings.append(("Chronos2", mode, args.chronos_python, dict(
-                chronos2_model_id=model_id(args.chronos_model), chronos2_series_mode=mode,
+                **snapshot, chronos2_series_mode=mode,
                 chronos2_local_files_only=args.local_files_only)))
     if args.backend in ("all", "timesfm"):
+        snapshot = checkpoint_options(cfg, "timesfm25", args.timesfm_model, args.timesfm_revision)
         settings.append(("TimesFM", "transformers", args.timesfm_python, dict(
-            timesfm25_model_id=model_id(args.timesfm_model), timesfm25_backend="transformers",
+            **snapshot, timesfm25_backend="transformers",
             timesfm25_local_files_only=args.local_files_only)))
     jobs = []
     for dataset in (DATA if args.dataset == "all" else [args.dataset]):
         data = {k: v for k, v in cfg[dataset].items() if k != "origins"}
         for predictor, variant, python, backend in settings:
+            prefix = "chronos2_" if predictor == "Chronos2" else "timesfm25_"
             exe = os.path.abspath(shutil.which(python) or os.path.expanduser(python))
             for seed in seeds:
                 relpath = f"{dataset}/{predictor}/{variant}/seed_{seed}"
@@ -92,12 +134,14 @@ def build_jobs(args, output):
                 for key, value in params.items():
                     command.extend([f"--{key}", str(value)])
                 jobs.append(dict(dataset=dataset, predictor=predictor, variant=variant, seed=seed,
-                                 relpath=relpath, k_values=budgets, command=command))
+                                 relpath=relpath, k_values=budgets, command=command,
+                                 model_id=backend[prefix + "model_id"], revision=backend.get(prefix + "revision"),
+                                 rand_init=search["regain_rand_init"]))
     return jobs
 
 
 def fingerprints(jobs):
-    paths = [CONFIG, ROOT / "run_regain.py", Path(__file__).resolve()]
+    paths = [CONFIG, ROOT / "run_regain.py", Path(__file__).resolve(), ROOT / "scripts" / "aggregate_paper.py"]
     for subdir in ("regain", "data_processing", "requirements"):
         paths.extend((ROOT / subdir).glob("*.txt" if subdir == "requirements" else "*.py"))
     for dataset in {job["dataset"] for job in jobs}:
@@ -124,11 +168,15 @@ def main(argv=None):
     for exe in {j["command"][0] for j in jobs}:
         if not os.access(exe, os.X_OK) or not Path(exe).is_file():
             p.error(f"Missing interpreter {exe}")
-    manifest = dict(smoke=args.smoke, sha256=fingerprints(jobs), jobs=jobs)
+    try:
+        checkpoints = local_checkpoint_hashes(jobs)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    manifest = dict(smoke=args.smoke, sha256=fingerprints(jobs), checkpoints=checkpoints, jobs=jobs)
     index = output / "manifest.json"
     if args.resume:
         if not index.is_file() or json.loads(index.read_text(encoding="utf-8")) != manifest:
-            p.error("Run settings, code or input data differ from the manifest. Choose a new --output.")
+            p.error("Settings, code, data or checkpoint weights differ from the manifest. Choose a new --output.")
     else:
         if output.exists():
             p.error("Output exists. Choose a new directory or use --resume for the same run.")
