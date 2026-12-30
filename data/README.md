@@ -14,7 +14,7 @@ To verify the daily table from the repository root, run the following commands i
 
 ```bash
 python data_processing/prepare_beijingmultisite_pm25_daily.py --output_path outputs/rebuilt.csv
-python -m unittest discover -s tests -p test_regain_unittest.py -k committed_daily
+cmp outputs/rebuilt.csv data/BeijingMultisitePM25Daily.csv
 ```
 
 Each daily mean uses all available hourly PM2.5 observations at that station. A day with no valid observations remains missing in the CSV. The loader applies forward fill per station, then backward fill, then zero fill for any remaining gaps.

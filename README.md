@@ -9,7 +9,7 @@ REGAIN learns auxiliary linear measurements that are valuable after reconciliati
 ![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%20cu128-76b900)
 ![Status](https://img.shields.io/badge/status-research%20code-lightgrey)
 
-[Repository structure](#repository-structure) · [Experiments](#reproduce-the-experiments) · [Data](data/README.md) · [Tests](#run-tests) · [Citation](#citation) · [License](#license)
+[Repository structure](#repository-structure) · [Experiments](#experiments) · [Data](data/README.md) · [Citation](#citation) · [License](#license)
 
 ## Introduction
 
@@ -55,28 +55,25 @@ REGAIN therefore evaluates candidate directions by empirical direct gain: the ta
 | Check the data | [Datasets and provenance](data/README.md) · [Beijing daily aggregation](data_processing/prepare_beijingmultisite_pm25_daily.py) |
 | Run and summarize experiments | [Single run](run_regain.py) · [Experiment launcher](scripts/reproduce.py) · [Table generation](scripts/aggregate_paper.py) |
 
-## Reproduce the experiments
+## Experiments
 
-### Data and settings
+### Data preparation
 
-Both [datasets](data/README.md) are included. The experiments in Tables 2 and 3 cover three forecasting settings and six seeds (39–44) per dataset. Each of the 36 runs evaluates direction budgets of 1, 2, 4, 6 and 8.
+Both [datasets](data/README.md) are ready to use. The [experiment settings](regain/paper.toml) specify six seeds (39–44) and five direction budgets (1, 2, 4, 6 and 8).
 
-The last four columns count rolling forecast origins. Gain is measured against BASE for Beijing and MinT for Tourism. Tourism also reports unreconciled BASE.
+| Dataset | Bottom / all series | Context / horizon | Gain relative to |
+|---|---:|---:|---|
+| Beijing PM2.5 | 12 / 12 | 30 / 7 days | BASE |
+| Tourism | 76 / 111 | 24 / 8 months | MinT |
 
-| Dataset | Bottom / all nodes | Context / horizon | Fit | Search | Select | Test |
-|---|---:|---:|---:|---:|---:|---:|
-| Beijing PM2.5 | 12 / 12 | 30 / 7 | 761 | 218 | 139 | 286 |
-| Tourism | 76 / 111 | 24 / 8 | 77 | 52 | 28 | 28 |
+### Environment requirements
 
-<details>
-<summary>Direction search and baseline settings</summary>
+Use Python 3.11 and PyTorch 2.8.0. The two forecasters require separate environments because they use different Transformers versions.
 
-- RAND uses three restarts. FLAP uses fit-split principal components. PRED searches for predictable auxiliary series. All auxiliary methods use pooled Ledoit–Wolf covariance estimates and the same regularized GLS projection.
-- REGAIN searches each direction from eight starts with three outer updates, five inner steps and step size 0.05. A strictly positive selection gain is required. REGAIN-JR starts from the stagewise solution at the same budget and keeps its accepted dimension. It uses at most ten outer updates with five fixed-covariance steps each. Only improved recomputed search gains are accepted.
-
-</details>
-
-The single-run CLI uses `RegainStagewise` for **REGAIN** and `Regain` for **REGAIN-JR**. For custom settings, run `python run_regain.py --help` in an experiment environment.
+| Forecaster | Forecast mode | Dependencies |
+|---|---|---|
+| [Chronos-2](https://huggingface.co/amazon/chronos-2) | Independent and joint | [Transformers 4.57.6](requirements/chronos2.txt) |
+| [TimesFM 2.5](https://huggingface.co/google/timesfm-2.5-200m-transformers) | Independent | [Transformers 5.5.4](requirements/timesfm.txt) |
 
 ### Installation
 
@@ -85,120 +82,66 @@ git clone https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-drive
 cd REGAIN
 ```
 
-Run the remaining commands in Bash from the repository root. The first model run needs access to Hugging Face or a local copy of each checkpoint.
+Run the commands below in Bash from the repository root. They use CUDA 12.8. For CPU runs, replace `cu128` with `cpu` and add `--device cpu` to the experiment command.
 
-| Frozen forecaster | Forecast mode | Environment |
-|---|---|---|
-| [Chronos-2](https://huggingface.co/amazon/chronos-2) | Independent and joint | [chronos-forecasting 2.2.2, Transformers 4.57.6](requirements/chronos2.txt) |
-| [TimesFM 2.5](https://huggingface.co/google/timesfm-2.5-200m-transformers) | Independent | [Transformers 5.5.4](requirements/timesfm.txt) |
-
-Use separate Python 3.11 environments for the two backends. The commands below install PyTorch 2.8.0 with CUDA 12.8. For CPU runs, replace `cu128` with `cpu` and pass `--device cpu` to the launcher.
+**Chronos-2**
 
 ```bash
 python3.11 -m venv .venv-chronos
+source .venv-chronos/bin/activate
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements/chronos2.txt
+python -m pip install --no-deps -e .
+deactivate
+```
+
+**TimesFM 2.5**
+
+```bash
 python3.11 -m venv .venv-timesfm
-for env in .venv-chronos .venv-timesfm; do
-  "$env/bin/python" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
-done
-.venv-chronos/bin/python -m pip install -r requirements/chronos2.txt
-.venv-timesfm/bin/python -m pip install -r requirements/timesfm.txt
-for env in .venv-chronos .venv-timesfm; do
-  "$env/bin/python" -m pip install --no-deps -e .
-  "$env/bin/python" -m pip check
-done
+source .venv-timesfm/bin/activate
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements/timesfm.txt
+python -m pip install --no-deps -e .
+deactivate
 ```
 
-### Experiment scripts
+### Running experiments
 
-Choose one of the following scripts to run a specific dataset or the full grid. Each accepts the [launcher](scripts/reproduce.py) flags. Set `PYTHON_EXE=python3.11` if your default `python3` is older than 3.11.
+The [launcher](scripts/reproduce.py) detects both environments and downloads the model weights from Hugging Face on first use.
 
-| Scope | Script | Jobs |
-|---|---|---:|
-| Table 2 · Beijing PM2.5 | [`run_beijingmultisite_multiseed.sh`](scripts/run_beijingmultisite_multiseed.sh) | 18 |
-| Table 3 · Tourism | [`run_tourism_multiseed.sh`](scripts/run_tourism_multiseed.sh) | 18 |
-| Both tables | [`run_all_paper_experiments.sh`](scripts/run_all_paper_experiments.sh) | 36 |
-
-**Preview the 36 jobs.** This command requires only Python 3.11+ and loads no checkpoints.
-
-```bash
-python3.11 scripts/reproduce.py --dry-run
-```
-
-**Check the setup.** The smoke test runs all six combinations of dataset and forecast mode with seed 42, a budget of one direction and a reduced search. Check for `table2_beijing.csv` and `table3_tourism.csv` in `outputs/smoke/`.
-
-```bash
-python3.11 scripts/reproduce.py --smoke --output outputs/smoke
-```
-
-**Run the full grid.** This is the computationally expensive step. To use two GPUs, append `--gpus 0 1`.
+Run all 36 experiments for **Tables 2 and 3** with one command. The launcher saves `table2_beijing.csv` and `table3_tourism.csv` in `outputs/paper/`.
 
 ```bash
 PYTHON_EXE=python3.11 bash scripts/run_all_paper_experiments.sh --output outputs/paper
 ```
 
-<details>
-<summary>Single runs, local checkpoints and resuming an experiment</summary>
+For a single dataset, choose one of these alternatives to the full run.
 
-The launcher detects both environments by name. For other paths, set `--chronos-python` and `--timesfm-python`, or `CHRONOS_PYTHON` and `TIMESFM_PYTHON`. A single-backend run needs only its own environment.
+| Dataset | Jobs | Command |
+|---|---:|---|
+| Beijing PM2.5 (Table 2) | 18 | `PYTHON_EXE=python3.11 bash scripts/run_beijingmultisite_multiseed.sh --output outputs/beijing` |
+| Tourism (Table 3) | 18 | `PYTHON_EXE=python3.11 bash scripts/run_tourism_multiseed.sh --output outputs/tourism` |
+
+For a **single experiment**, this example runs Chronos-2 in joint mode on Tourism with seed 39.
 
 ```bash
-# Run one Tourism experiment with the full search budget
 python3.11 scripts/reproduce.py --dataset tourism --backend chronos2 --mode grouped \
   --seeds 39 --output outputs/tourism-39
-
-# Use local checkpoint directories
-python3.11 scripts/reproduce.py --local-files-only --chronos-model /path/to/chronos-2 \
-  --timesfm-model /path/to/timesfm-2.5 --output outputs/offline
-
-# Resume the full grid with the original settings and paths
-python3.11 scripts/reproduce.py --output outputs/paper --resume
 ```
 
-</details>
-
-### Results
-
-The launcher saves directions, logs and search traces for each job. It writes the files below to the output directory. The [aggregation script](scripts/aggregate_paper.py) uses only jobs listed in that run's manifest.
-
-| File | Contents |
-|---|---|
-| `table2_beijing.csv`, `table3_tourism.csv` | Metric means and sample standard deviations across seeds. Standard deviations are blank for a single seed. |
-| `combined_selected_summary.csv` | Selected budget, number of accepted directions and metrics for each method and seed |
-| `combined_k_sweep.csv` | Metrics at each direction budget |
-| `combined_efficiency.csv` | Runtime and computational cost |
-| `manifest.json` | Commands, settings, checkpoint identifiers and file fingerprints used to validate resumed runs |
-
-<details>
-<summary>Rebuild tables and plot results</summary>
+After the full run, use these commands to **plot performance** across direction budgets for both datasets.
 
 ```bash
-python3.11 scripts/aggregate_paper.py outputs/paper
-DATASET=tourism PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
 DATASET=beijingmultisite PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
+DATASET=tourism PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
 ```
-
-For additional Tourism diagnostics, pass `--diagnostics` when launching the experiment. For Beijing station weights, choose a TimesFM seed that accepted a direction.
-
-```bash
-PYTHON_BIN=.venv-timesfm/bin/python SEED=39 bash scripts/plot_beijing_pm25_direction_interpretation.sh outputs/paper
-```
-
-</details>
 
 ### Reproducibility notes
 
 - **Forecasting environment.** Appendix B.4 lists Transformers 4.57.6. The TimesFM adapter uses 5.5.4 because 4.57.6 lacks `TimesFm2_5ModelForPrediction`. Both backends use float32 weights. Chronos-2 uses the median forecast. TimesFM left-pads short contexts to 32 steps.
 - **Data.** The Beijing hourly files yield 65 missing station-days before imputation. Appendix B.1 reports 54. The [data notes](data/README.md) document how to rebuild the daily series.
 - **Numerical comparisons.** The scripts report results from each new run. Exact agreement with the published tables has not been verified.
-
-## Run tests
-
-The adapter tests use small, randomly initialized models and require no pretrained weights. Each environment skips the other backend's adapter test.
-
-```bash
-.venv-chronos/bin/python -m unittest discover -s tests -v
-.venv-timesfm/bin/python -m unittest discover -s tests -v
-```
 
 ## Citation
 
