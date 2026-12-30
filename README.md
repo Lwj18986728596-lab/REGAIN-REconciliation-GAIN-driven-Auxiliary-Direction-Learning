@@ -43,17 +43,19 @@ REGAIN therefore evaluates candidate directions by empirical direct gain: the ta
 - Optional REGAIN-JR local joint refinement after the stagewise solution.
 - Baselines including no-auxiliary comparators, natural-only/MinT reconciliation for hierarchical settings, FLAP-style principal components, random directions, and predictability-based auxiliary selection.
 - Frozen-oracle evaluation with Chronos-2 and TimesFM 2.5.
-- Multi-seed experiment scripts for Tourism and BeijingMultisite PM2.5.
+- Multi-seed experiment scripts for Tourism and Beijing PM2.5.
 
 ## Repository structure
 
-| Task | Where to look |
+| Directory or file | Description |
 |---|---|
-| Use REGAIN in Python | [`fit_regain` and `RegainResult`](regain/api.py) |
-| Follow the method | [Gain, stagewise search and joint refinement](regain/formulation.py) · [Geometry](regain/geometry.py) · [Baselines](regain/baselines.py) |
-| Inspect the experiments | [Paper settings](regain/paper.toml) · [Model adapters](regain/predictors.py) · [Experiment logic](regain/experiment.py) |
-| Check the data | [Datasets and provenance](data/README.md) · [Beijing daily aggregation](data_processing/prepare_beijingmultisite_pm25_daily.py) |
-| Run and summarize experiments | [Single run](run_regain.py) · [Experiment launcher](scripts/reproduce.py) · [Table generation](scripts/aggregate_paper.py) |
+| [`regain/`](regain/) | [Python API](regain/api.py), [REGAIN and REGAIN-JR](regain/formulation.py), [geometry](regain/geometry.py) and [baselines](regain/baselines.py) |
+| [`data/`](data/) | Beijing PM2.5 and Tourism datasets with [source and preprocessing notes](data/README.md) |
+| [`data_processing/`](data_processing/) | [Daily PM2.5 aggregation](data_processing/prepare_beijingmultisite_pm25_daily.py) from hourly station records |
+| [`scripts/`](scripts/) | [Experiment launcher](scripts/reproduce.py), [table generation](scripts/aggregate_paper.py) and [visualization](scripts/plot_regain_figures.sh) |
+| [`requirements/`](requirements/) | Dependencies for the [Chronos-2 and TimesFM adapters](regain/predictors.py) |
+| [`assets/`](assets/) | [REGAIN framework diagram](assets/regain-framework.png) |
+| [`run_regain.py`](run_regain.py) | Command-line entry point for a [single experiment](regain/experiment.py) |
 
 ## Experiments
 
@@ -108,40 +110,52 @@ deactivate
 
 ### Running experiments
 
-The [launcher](scripts/reproduce.py) detects both environments and downloads the model weights from Hugging Face on first use.
+The [launcher](scripts/reproduce.py) detects both environments and downloads pretrained weights from Hugging Face on first use.
 
-Run all 36 experiments for **Tables 2 and 3** with one command. The launcher saves `table2_beijing.csv` and `table3_tourism.csv` in `outputs/paper/`.
-
-```bash
-PYTHON_EXE=python3.11 bash scripts/run_all_paper_experiments.sh --output outputs/paper
-```
-
-For a single dataset, choose one of these alternatives to the full run.
-
-| Dataset | Jobs | Command |
-|---|---:|---|
-| Beijing PM2.5 (Table 2) | 18 | `PYTHON_EXE=python3.11 bash scripts/run_beijingmultisite_multiseed.sh --output outputs/beijing` |
-| Tourism (Table 3) | 18 | `PYTHON_EXE=python3.11 bash scripts/run_tourism_multiseed.sh --output outputs/tourism` |
-
-For a **single experiment**, this example runs Chronos-2 in joint mode on Tourism with seed 39.
+**Both datasets (Tables 2 and 3)**
 
 ```bash
-python3.11 scripts/reproduce.py --dataset tourism --backend chronos2 --mode grouped \
-  --seeds 39 --output outputs/tourism-39
+python3.11 scripts/reproduce.py --output outputs/paper
 ```
 
-After the full run, use these commands to **plot performance** across direction budgets for both datasets.
+The full run aggregates 36 experiments into `table2_beijing.csv` and `table3_tourism.csv` in `outputs/paper/`.
+
+**Single dataset**
+
+Choose one of the following commands to run 18 experiments on a single dataset.
 
 ```bash
-DATASET=beijingmultisite PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
-DATASET=tourism PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
+# Beijing PM2.5 (Table 2)
+python3.11 scripts/reproduce.py --dataset beijingmultisite --output outputs/beijing
 ```
+
+```bash
+# Tourism (Table 3)
+python3.11 scripts/reproduce.py --dataset tourism --output outputs/tourism
+```
+
+Use a new output directory for each run. For additional options, run `python3.11 scripts/reproduce.py --help`.
+
+### Visualization
+
+After the full run, plot forecast performance across direction budgets for both datasets.
+
+```bash
+source .venv-chronos/bin/activate
+
+DATASET=beijingmultisite bash scripts/plot_regain_figures.sh outputs/paper
+DATASET=tourism bash scripts/plot_regain_figures.sh outputs/paper
+
+deactivate
+```
+
+Figures are saved in `outputs/paper/figures/`. For a single dataset, run only the matching plot command and replace `outputs/paper` with the directory you passed to `--output`.
 
 ### Reproducibility notes
 
-- **Forecasting environment.** Appendix B.4 lists Transformers 4.57.6. The TimesFM adapter uses 5.5.4 because 4.57.6 lacks `TimesFm2_5ModelForPrediction`. Both backends use float32 weights. Chronos-2 uses the median forecast. TimesFM left-pads short contexts to 32 steps.
-- **Data.** The Beijing hourly files yield 65 missing station-days before imputation. Appendix B.1 reports 54. The [data notes](data/README.md) document how to rebuild the daily series.
-- **Numerical comparisons.** The scripts report results from each new run. Exact agreement with the published tables has not been verified.
+- Chronos-2 uses Transformers 4.57.6 as listed in Appendix B.4. The TimesFM environment uses 5.5.4 for `TimesFm2_5ModelForPrediction`.
+- The Beijing data contain 65 missing station-days before imputation. Appendix B.1 reports 54. See the [data notes](data/README.md) for details.
+- Exact numerical agreement with the published tables has not been verified.
 
 ## Citation
 
