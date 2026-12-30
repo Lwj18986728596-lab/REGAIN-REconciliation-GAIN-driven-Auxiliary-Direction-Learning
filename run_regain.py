@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 import os
-import warnings
-
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-warnings.filterwarnings("ignore")
 
 
 def main():
-    from utils.cli import build_regain_parser, parse_csv_ints, parse_csv_strings
-    from utils.runtime import prepare_run_artifacts, tee_output
+    from regain.cli import build_regain_parser, parse_csv_ints, parse_csv_strings, resolve_splits
+    from regain.runtime import prepare_run_artifacts, tee_output
 
     parser = build_regain_parser()
     args = parser.parse_args()
-    if getattr(args, "test_ratio", None) is not None:
-        args.val_ratio = 1.0 - float(args.test_ratio) - float(args.train_ratio)
-        if args.val_ratio <= 0.0:
-            parser.error("--train_ratio and --test_ratio must leave a positive validation segment.")
+    try:
+        resolve_splits(args)
+    except ValueError as error:
+        parser.error(str(error))
     args.regain_k_values = parse_csv_ints(args.regain_k_values)
     args.regain_compare_methods = parse_csv_strings(args.regain_compare_methods)
+    if not args.regain_k_values or min(args.regain_k_values) <= 0 or len(set(args.regain_k_values)) != len(args.regain_k_values):
+        parser.error("Specify distinct positive direction budgets.")
+    if min(args.regain_gaintr_stagewise_restarts, args.regain_gaintr_stagewise_outer_loops,
+           args.regain_gaintr_stagewise_inner_steps, args.regain_gaintr_stagewise_lr,
+           args.regain_joint_inner_steps, args.regain_restarts) <= 0 or args.regain_gaintr_joint_max_iter < 0:
+        parser.error("Invalid search settings.")
     os.makedirs(args.out_dir, exist_ok=True)
     artifacts = prepare_run_artifacts(args.out_dir, "regain", args)
 

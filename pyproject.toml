@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "regain-forecast"
+version = "0.1.0"
+description = "REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2",
+    "scikit-learn>=1.3",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+plots = ["matplotlib>=3.7", "seaborn>=0.13"]
+
+[project.scripts]
+regain-run = "run_regain:main"
+
+[tool.setuptools]
+packages = ["regain", "data_processing"]
+py-modules = ["run_regain"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+regain = ["paper.toml"]

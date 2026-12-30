@@ -1,0 +1,39 @@
+# Table 1, Section 6.2 and Appendix B. Each row uses all listed seeds and budgets.
+seeds = [39, 40, 41, 42, 43, 44]
+k_values = [1, 2, 4, 6, 8]
+
+[search]
+regain_restarts = 3
+regain_gaintr_stagewise_restarts = 8
+regain_gaintr_stagewise_outer_loops = 3
+regain_gaintr_stagewise_inner_steps = 5
+regain_gaintr_stagewise_lr = 0.05
+regain_gaintr_joint_max_iter = 10
+regain_joint_inner_steps = 5
+regain_val_block_count = 1
+regain_val_block_min_gain = 0.0
+data_normalization = "none"
+
+[tourism]
+seq_len = 24
+pred_len = 8
+train_ratio = 0.70
+val_ratio = 0.15
+test_ratio = 0.15
+regain_split_cov_len = 108
+regain_split_search_len = 60
+batch_size = 32
+origins = [77, 52, 28, 28]
+regain_compare_methods = "MinTShrinkage,RandomU,FLAP,PredictabilityRTR,RegainStagewise,Regain"
+
+[beijingmultisite]
+seq_len = 30
+pred_len = 7
+train_ratio = 0.70
+val_ratio = 0.10
+test_ratio = 0.20
+regain_split_cov_len = 78
+regain_split_search_len = 22
+batch_size = 2
+origins = [761, 218, 139, 286]
+regain_compare_methods = "RandomU,FLAP,PredictabilityRTR,RegainStagewise,Regain"

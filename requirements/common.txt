@@ -1,0 +1,13 @@
+# Install the PyTorch 2.8.0 wheel for your CPU or CUDA platform first.
+# The paper ran on Python 3.11 with the CUDA 12.8 wheel.
+torch==2.8.0
+numpy==2.4.3
+pandas==3.0.2
+scipy==1.17.0
+scikit-learn==1.8.0
+matplotlib==3.10.8
+seaborn==0.13.2
+accelerate==1.13.0
+safetensors==0.7.0
+tokenizers==0.22.2
+PyYAML==6.0.3

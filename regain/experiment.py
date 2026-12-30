@@ -1,4 +1,6 @@
 from contextlib import nullcontext
+from importlib import metadata
+import platform
 import copy
 import itertools
 import time
@@ -16,10 +18,8 @@ from regain.formulation import (
     run_method_sweep,
 )
 from regain.predictors import build_predictor
-from utils.metrics import denormalize_bottom
-from utils.tools import namespace_to_dict, save_json
-
-from exp.exp_basic import ExpBasic
+from regain.data import denormalize_bottom, prepare_data_bundle
+from regain.tools import ensure_dir, namespace_to_dict, save_json, set_seed
 
 try:
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -72,7 +72,9 @@ class FrozenPredictorForecaster:
         return model
 
     def _get_model(self, n_series):
-        cache_key = int(1 if self.mode == "per_series" else n_series)
+        # Both foundation models infer channel count from the input. A new
+        # auxiliary budget must not allocate a second copy of frozen weights.
+        cache_key = 1 if self.mode == "per_series" or self._predictor_key() in {"CHRONOS2", "TIMESFM25"} else int(n_series)
         if cache_key not in self.models:
             model = self._build_model(n_series)
             for parameter in model.parameters():
@@ -394,12 +396,36 @@ class SyntheticAuxOracleForecaster:
         return target - error
 
 
-class ExpRegain(ExpBasic):
+class ExpRegain:
+    @staticmethod
+    def _has_observed_upper(bundle):
+        meta = getattr(bundle, "meta", {}) or {}
+        return bool(meta.get("has_observed_upper", str(meta.get("dataset", "")).lower() in {"tourism", "bts"}))
+
+    def __init__(self, args):
+        from regain.cli import parse_csv_ints, parse_csv_strings, resolve_splits
+        if hasattr(args, "train_ratio") and hasattr(args, "dataset"):
+            resolve_splits(args)
+        for key, parse in (("regain_k_values", parse_csv_ints), ("regain_compare_methods", parse_csv_strings)):
+            if isinstance(getattr(args, key, None), str):
+                setattr(args, key, parse(getattr(args, key)))
+        self.args = args
+        ensure_dir(args.out_dir)
+        self.device = torch.device(args.device)
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is unavailable. Select --device cpu explicitly.")
+        set_seed(args.seed)
+
+    def _prepare_bundle(self, dataset):
+        return prepare_data_bundle(self.args, dataset)
+
+
     DEFAULT_REGAIN_SPLIT_COV_LEN = 108
     DEFAULT_REGAIN_SPLIT_SEARCH_LEN = 60
     BEIJINGMULTISITE_DEFAULT_REGAIN_COV_RATIO = 0.78
     NONHIERARCHICAL_DEFAULT_REGAIN_COV_RATIO = BEIJINGMULTISITE_DEFAULT_REGAIN_COV_RATIO
     METHOD_ALIASES = {
+        "NATURALONLY": "MinT-Shrinkage",
         "MINTOLS": "MinT-OLS",
         "OLS": "MinT-OLS",
         "MINTWLSDIAG": "MinT-WLS-diag",
@@ -835,7 +861,7 @@ class ExpRegain(ExpBasic):
         else:
             rmse_bottom = float("nan")
             rmse_upper = float("nan")
-            rmse_all = float("nan")
+            rmse_all = float(eval_test["rmse"]["all"])
             rmse_series_mean = float("nan")
         reported_subset_label = str(reported_subset_label or "reported").strip().lower()
         reported_mae = float(eval_test["rmse"].get(f"mae_{reported_subset_label}", float("nan")))
@@ -1598,6 +1624,10 @@ class ExpRegain(ExpBasic):
             dtype=torch.float64,
         )
 
+        if getattr(self.args, "paper_protocol", False):
+            from regain.protocol import validate_layout
+            validate_layout(dataset, self.args.seq_len, self.args.pred_len, problem.split_layout())
+
         precompute_start = time.time()
         problem.precompute()
         print(f"  baseline precompute ok ({time.time() - precompute_start:.2f}s)")
@@ -1613,6 +1643,16 @@ class ExpRegain(ExpBasic):
         )
 
         config_payload = namespace_to_dict(self.args)
+        environment = {"python": platform.python_version(), "cuda": torch.version.cuda}
+        for package in ("torch", "numpy", "pandas", "scipy", "scikit-learn",
+                        "transformers", "chronos-forecasting", "huggingface-hub", "accelerate"):
+            try:
+                environment[package] = metadata.version(package)
+            except metadata.PackageNotFoundError:
+                continue
+        if self.device.type == "cuda":
+            environment["gpu"] = torch.cuda.get_device_name(self.device)
+        config_payload["environment"] = environment
         config_payload.update(
             {
                 "dataset": dataset,
@@ -1644,7 +1684,10 @@ class ExpRegain(ExpBasic):
         reported_channel_names = bundle.meta.get("reported_channel_subset_channels", [])
         reported_channel_indices = bundle.meta.get("reported_channel_subset_indices", [])
 
-        base_forecast_selections = self._collect_base_forecast_selections(bundle, problem, forecaster)
+        # The unreconciled all-node input below is the BASE row in both tables.
+        base_forecast_selections = {} if getattr(self.args, "paper_protocol", False) else (
+            self._collect_base_forecast_selections(bundle, problem, forecaster)
+        )
         for method_name, selection in base_forecast_selections.items():
             selected_models[method_name] = selection
             method_selections[method_name] = selection
@@ -1842,7 +1885,10 @@ class ExpRegain(ExpBasic):
             self._sync_device()
             self._reset_peak_memory_stats()
             method_wall_start = time.perf_counter()
+            stage = method_selections.get("Regain-Stagewise") if method_name == "Regain" else None
             selection = run_method_sweep(
+                direct_gain_warm_start_per_k=stage["per_k"] if stage else None,
+                joint_inner_steps=self.args.regain_joint_inner_steps,
                 problem=problem,
                 method_name=method_name,
                 k_values=self.args.regain_k_values,
@@ -1854,7 +1900,8 @@ class ExpRegain(ExpBasic):
                 stagewise_outer_loops=self.args.regain_gaintr_stagewise_outer_loops,
                 stagewise_inner_steps=self.args.regain_gaintr_stagewise_inner_steps,
                 stagewise_lr=self.args.regain_gaintr_stagewise_lr,
-                joint_max_iter=self.args.regain_gaintr_joint_max_iter,
+                joint_max_iter=(0 if method_name == "Predictability-based auxiliary selection"
+                                and getattr(self.args, "paper_protocol", False) else self.args.regain_gaintr_joint_max_iter),
                 radius_init_scale=self.args.regain_gaintr_radius_init,
                 radius_max_scale=self.args.regain_gaintr_radius_max,
                 radius_min_scale=self.args.regain_gaintr_radius_min,

@@ -1,279 +1,128 @@
-# REGAIN
+# REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning
 
-### REconciliation GAIN-driven Auxiliary Direction Learning
+Weijia Li, Shun Hu and Yanfei Kang · *Statistical Analysis and Data Mining* 19(6), e70119 (2026) · [Paper](https://doi.org/10.1002/sam.70119)
 
-REGAIN learns auxiliary linear measurements that are valuable after reconciliation, selecting directions by downstream target-weighted gain rather than by standalone predictability or fixed component structure.
+REGAIN learns linear combinations of bottom-level time series. A frozen forecaster predicts these auxiliary series, and a generalized least squares (GLS) projection combines them with the original forecasts. The algorithm retains a direction when it improves the target-weighted loss on the selection split. REGAIN-JR jointly refines the accepted directions.
 
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0%2Bcu128-ee4c2c)
-![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%20cu128-76b900)
-![Status](https://img.shields.io/badge/status-research%20code-lightgrey)
+[Use the package](#use-the-package) · [Reproduce the experiments](#reproduce-the-experiments) · [Check the data](data/README.md) · [Run tests](#run-tests)
 
-## Introduction
+## Use the package
 
-**REGAIN** is a paper-code repository for learning auxiliary linear
-measurements for forecast reconciliation. The central question is whether
-additional directions, forecast as extra series and then reconciled jointly
-with the original measurements, can improve the final target forecasts.
+From the repository root, run `python -m pip install -e .` with Python 3.11 or later. The core API accepts a differentiable PyTorch callable. This example runs on CPU without a pretrained checkpoint.
 
-Unlike component methods that select auxiliary series by variance explained or
-standalone forecastability, REGAIN scores directions by the gain they deliver
-after entering the reconciliation system. The experiments use frozen
-time-series foundation models as forecasting oracles, so the comparison focuses
-on measurement design rather than repeated forecaster retraining.
+```python
+import torch
+from regain import fit_regain
 
-## Why REGAIN?
+torch.manual_seed(42)
+x = torch.randn(100, 4, dtype=torch.float64)
 
-Forecast reconciliation typically starts from a measurement system that is already specified, then asks how base forecasts should be projected or combined within that system. REGAIN studies the complementary design problem: whether a small number of learned linear measurements can be added so that, after they are forecast and included in an augmented GLS reconciliation solve, the final forecasts on the original targets improve.
+def forecast(windows):
+    return windows[:, -1:, :].tanh().expand(-1, 2, -1)
 
-The central point is that auxiliary usefulness is a downstream property. A series with high variance or good standalone predictability may still be nearly redundant with the original forecast errors, while a less obvious direction can be valuable if it carries complementary information about unresolved target-relevant uncertainty and can be forecast with sufficiently low effective noise.
+fit = fit_regain(
+    x, forecast, seq_len=8, pred_len=2,
+    split_ends=(48, 72, 88), k_values=(1, 2),
+    joint_refinement=True, seed=42,
+)
+print(fit.k_effective, fit.test_gain)
+print(fit.predict(x).shape)  # torch.Size([2, 4])
+```
 
-REGAIN therefore evaluates candidate directions by empirical direct gain: the target-weighted loss reduction of the final reconciled forecasts relative to the no-auxiliary comparator. The frozen-oracle design uses a shared forecasting oracle without repeated forecaster adaptation, helping isolate the effect of auxiliary measurement design.
+- Supply `x` as a finite matrix of shape `[time, bottom series]`. The three exclusive endpoints separate covariance fitting, search, selection and test in chronological order.
+- The callable maps `[batch, context, channels]` to `[batch, horizon, channels]`. Keep input gradients enabled during search and freeze any model parameters. The channel count can change between calls.
+- For a hierarchy, pass `s_matrix=S` with bottom nodes in the last identity block. The optional `q_matrix=Q` weights all reported nodes. The default weights use inverse fit-split variances.
+- `fit.directions` contains the accepted original-scale columns. Zero accepted columns is valid. `fit.predict(history)` returns all nodes, including aggregates. The default `joint_refinement=False` runs stagewise REGAIN.
 
-## Features
+## Reproduce the experiments
 
-- Gain-driven auxiliary direction learning for arbitrary multivariate time series, with hierarchical and grouped forecasting as structured special cases.
-- Stagewise REGAIN direction discovery with held-out marginal-gain screening.
-- Optional REGAIN-JR local joint refinement after the stagewise solution.
-- Baselines including no-auxiliary comparators, natural-only/MinT reconciliation for hierarchical settings, FLAP-style principal components, random directions, and predictability-based auxiliary selection.
-- Frozen-oracle evaluation with Chronos-2 and TimesFM 2.5.
-- Multi-seed experiment scripts for Tourism and BeijingMultisite PM2.5.
+### Install the oracle environments
 
-## Results
-
-The paper experiments use seeds **39, 40, 41, 42, 43, and 44**. Results are reported on two complementary settings:
-
-- **Beijing PM2.5** is an ordinary multivariate benchmark with 12 station-level daily PM2.5 series. Since there is no supplied hierarchy, improvements come from learned auxiliary measurements of the observed station series.
-- **Tourism** is a natural-hierarchy benchmark with 76 bottom-level regional series and 35 upper-level aggregate series. REGAIN evaluates whether learned auxiliary measurements outside the supplied hierarchy can improve forecasts beyond no-auxiliary hierarchical reconciliation.
-
-Across the reported settings, gain-selected directions usually improve over the corresponding no-auxiliary comparator. The strongest improvement appears in the
-Tourism setting with Chronos-2 grouped forecasting, where learned auxiliary measurements add information beyond standard MinT reconciliation. The comparisons also show why REGAIN optimizes downstream gain directly: standalone auxiliary predictability and fixed principal-component augmentation can select directions that are less useful after reconciliation.
-
-Aggregated results are written under each output root as:
-
-- `combined_selected_summary.csv`
-- `combined_k_sweep.csv`
-- `combined_efficiency.csv` for Tourism runs
-- `combined_prefix_diagnostics.csv` and `combined_candidate_diagnostics.csv`
-  when diagnostics export is enabled
-
-## Installation
-
-### Prerequisites
-
-- Python 3.11+
-- PyTorch with a CUDA wheel that matches your local driver and GPU
-- `chronos-forecasting` for Chronos-2 experiments
-- `transformers`, `accelerate`, `huggingface_hub`, and `safetensors` for foundation-model loading
-- A Transformers backend that exposes `TimesFm2_5ModelForPrediction` for the
-  TimesFM 2.5 experiments used by the paper scripts
-- GPU strongly recommended for full paper runs
-
-This repository does **not** ship a Python environment. Do not commit `.venv/`
-or other local environment directories. Create your own environment and point
-the runners at its Python executable.
-
-Example setup:
+Use separate environments for the two model adapters. The commands below use Bash, Python 3.11 and PyTorch 2.8.0 with CUDA 12.8. For CPU checks replace `cu128` with `cpu` and add `--device cpu` to the launcher.
 
 ```bash
-python3 -m venv /path/to/your/venv
-source /path/to/your/venv/bin/activate
-
-python -m pip install --upgrade pip setuptools wheel
-pip install numpy pandas scipy scikit-learn matplotlib seaborn tqdm
+python3.11 -m venv .venv-chronos
+python3.11 -m venv .venv-timesfm
+for env in .venv-chronos .venv-timesfm; do
+  "$env/bin/python" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+done
+.venv-chronos/bin/python -m pip install -r requirements/chronos2.txt
+.venv-timesfm/bin/python -m pip install -r requirements/timesfm.txt
+for env in .venv-chronos .venv-timesfm; do
+  "$env/bin/python" -m pip install --no-deps -e .
+  "$env/bin/python" -m pip check
+done
 ```
 
-Install PyTorch using the command recommended by the official PyTorch selector
-for your platform and CUDA driver. For a CUDA 12.8 setup similar to the reported
-experiments, the command is:
+The launcher detects both environments. Other interpreter locations can be supplied through `--chronos-python` and `--timesfm-python`, or `CHRONOS_PYTHON` and `TIMESFM_PYTHON`. For a single backend, only its environment is needed. The repository includes the data. The first model run requires Hugging Face access or local checkpoints.
+
+| Frozen oracle | Setting | Checkpoint | Dependencies |
+|---|---|---|---|
+| Chronos-2 | Independent series and joint groups | [amazon/chronos-2](https://huggingface.co/amazon/chronos-2) | chronos-forecasting 2.2.2, Transformers 4.57.6 |
+| TimesFM 2.5 | Independent series | [google/timesfm-2.5-200m-transformers](https://huggingface.co/google/timesfm-2.5-200m-transformers) | Transformers 5.5.4 |
+
+**Environment difference.** Appendix B.4 lists Transformers 4.57.6. This version lacks `TimesFm2_5ModelForPrediction`, so the TimesFM adapter uses 5.5.4 for differentiable forecasts. Both backends use float32 weights. Chronos-2 uses the median quantile. TimesFM left-pads short contexts to the 32-step patch length.
+
+### Launch
+
+Run the following commands from the repository root. The launcher requires Python 3.11+ and uses only the standard library. The first command prints the 36 jobs without creating files or loading models.
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cu128
+python3.11 scripts/reproduce.py --dry-run
+python3.11 scripts/reproduce.py --smoke --output outputs/smoke
+python3.11 scripts/reproduce.py --output outputs/paper
 ```
 
-The reported experiments used PyTorch `2.8.0+cu128` (CUDA 12.8 build) with
-NVIDIA driver `580.82.07` on Tesla V100-SXM2-16GB GPUs. Other CUDA builds can
-be used as long as they are compatible with your driver and GPU.
-
-Install the forecasting backends:
+The smoke run uses seed 42, budget 1 and a reduced search. It still exercises both data sets, all three oracle settings and all applicable methods. Keep smoke results separate from paper estimates. The full run is computationally expensive. Use `--gpus 0 1` to run one worker per device.
 
 ```bash
-pip install chronos-forecasting transformers accelerate huggingface_hub safetensors
+# Resume a matching interrupted run
+python3.11 scripts/reproduce.py --output outputs/paper --resume
+
+# Run one setting with the full search budget
+python3.11 scripts/reproduce.py --dataset tourism --backend chronos2 --mode grouped \
+  --seeds 39 --output outputs/tourism-39
+
+# Use local, versioned checkpoint directories
+python3.11 scripts/reproduce.py --local-files-only --chronos-model /path/to/chronos-2 \
+  --timesfm-model /path/to/timesfm-2.5 --output outputs/offline
 ```
 
-The TimesFM experiments in this repository use `TIMESFM25_BACKEND=transformers`
-and the checkpoint `google/timesfm-2.5-200m-transformers`. Your active
-Transformers installation must provide `TimesFm2_5ModelForPrediction`. If it
-does not, update Transformers to a compatible version or provide a compatible
-local Transformers implementation through `TIMESFM_VENDOR_DIR`. The code also
-has an experimental `--timesfm25_backend timesfm` path for the official Google
-TimesFM package, but the reproduction scripts use the Transformers backend.
+The three `scripts/run_*.sh` wrappers forward the same flags. Set `PYTHON_EXE` if the default `python3` is older than 3.11. For custom runs, use `regain-run --help` or `python run_regain.py --help` from the project root. In the single-run CLI, `RegainStagewise` maps to REGAIN and `Regain` to REGAIN-JR.
 
-The multi-seed scripts use `PYTHON_EXE` when it is set:
+### Experimental design
+
+[regain/paper.toml](regain/paper.toml) holds the shared settings. The runner checks the number of rolling origins in each segment against Table 1. The four columns below count forecast origins, not observations.
+
+| Dataset | Bottom / all nodes | Context / horizon | Fit | Search | Select | Test |
+|---|---:|---:|---:|---:|---:|---:|
+| Beijing PM2.5 | 12 / 12 | 30 / 7 | 761 | 218 | 139 | 286 |
+| Tourism | 76 / 111 | 24 / 8 | 77 | 52 | 28 | 28 |
+
+- The grid crosses both datasets with the three oracle settings and seeds 39–44. Each job sweeps direction budgets 1, 2, 4, 6 and 8. The reference is BASE for Beijing and MINT for Tourism. Tourism also reports unreconciled BASE.
+- RAND uses three restarts. FLAP uses fit-split principal components. PRED searches for predictable auxiliary series. All auxiliary methods use pooled Ledoit–Wolf covariance estimates and the same regularized GLS projection.
+- REGAIN searches each direction from eight starts with three outer updates, five inner steps and step size 0.05. A strictly positive selection gain is required. REGAIN-JR starts from the stagewise solution at the same budget and keeps its accepted dimension. It uses at most ten outer updates with five fixed-covariance steps each. Only improved recomputed search gains are accepted.
+- The input data, split definitions and implementation details matter for numerical comparisons. The [data notes](data/README.md) document a discrepancy in missing station-days. Treat the generated tables as new runs. Exact agreement with the published numbers has not been verified.
+
+### Outputs
+
+Each output directory has a manifest with the commands, budgets and SHA-256 fingerprints of the code, requirements and processed data. A job records its arguments, package versions, split boundaries, search trace, selected directions, logs and a completion marker. Resume requires matching settings, paths and fingerprints. Use immutable local checkpoint directories to control weight revisions.
+
+The launcher validates completed jobs and writes `table2_beijing.csv`, `table3_tourism.csv`, `combined_selected_summary.csv`, `combined_k_sweep.csv` and `combined_efficiency.csv` for the requested datasets. The tables report per-seed means and sample standard deviations. Single-seed standard deviations are blank. The summarizer reads only the jobs in this run's manifest.
 
 ```bash
-export PYTHON_EXE="/path/to/your/venv/bin/python"
+python3.11 scripts/aggregate_paper.py outputs/paper
+DATASET=tourism PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
+DATASET=beijingmultisite PYTHON_EXE=.venv-chronos/bin/python bash scripts/plot_regain_figures.sh outputs/paper
 ```
 
-Most virtual environments should not set `PYTHONHOME`. Only set it if your
-local environment explicitly requires it:
+Use `--diagnostics` at launch for additional Tourism diagnostics. Plot per-seed Beijing weights with `PYTHON_BIN=.venv-timesfm/bin/python SEED=39 bash scripts/plot_beijing_pm25_direction_interpretation.sh outputs/paper` using a TimesFM seed that accepted a direction. Generated results and model checkpoints are ignored by Git.
+
+## Run tests
 
 ```bash
-export PYTHONHOME="/path/to/your/venv"
+.venv-chronos/bin/python -m unittest discover -s tests -v
+.venv-timesfm/bin/python -m unittest discover -s tests -v
 ```
 
-Model weights are downloaded from Hugging Face on first use unless you enable
-the corresponding `*_LOCAL_FILES_ONLY=true` option and pre-populate the local
-cache. Full seed 39-44 runs can take many hours to days depending on GPU count,
-model backend, and method set.
-
-## Data
-
-Processed data files are included under `data/`:
-
-- `data/bts_tourism.csv`: Tourism bottom-level quarterly time series.
-- `data/S_tourism.csv`: Tourism aggregation matrix.
-- `data/BeijingMultisitePM25Daily.csv`: daily PM2.5 wide table for 12 Beijing monitoring stations.
-
-The raw Beijing PM2.5 source files are also included under
-`data/beijing+multi+site+air+quality+data/`. To rebuild the processed daily
-PM2.5 file from the original hourly station CSVs, run:
-
-```bash
-python data_processing/prepare_beijingmultisite_pm25_daily.py \
-  --input_dir data/beijing+multi+site+air+quality+data/PRSA_Data_20130301-20170228 \
-  --output_path data/BeijingMultisitePM25Daily.csv
-```
-
-The processed files are derived from the public data sources used in the paper:
-
-- Tourism: Rob J Hyndman public tourism data file,
-  https://robjhyndman.com/data/TourismData_v4.csv
-- Beijing PM2.5: UCI Beijing Multi-Site Air Quality data set,
-  https://archive.ics.uci.edu/dataset/501/beijing+multi+site+air+quality+data
-
-Dataset use is governed by the original data providers.
-
-## How To Use
-
-`run_regain.py` is the single-run entrypoint. It parses CLI arguments, creates logs and parameter snapshots, runs `regain.experiment.ExpRegain`, and writes
-artifacts to `--out_dir`.
-
-Example: run one Tourism experiment with Chronos-2 grouped forecasting.
-
-```bash
-"$PYTHON_EXE" run_regain.py \
-  --dataset tourism \
-  --predictor Chronos2 \
-  --device cuda \
-  --out_dir outputs/tourism_chronos2/Chronos2/grouped/seed_39 \
-  --seed 39 \
-  --chronos2_series_mode grouped \
-  --regain_k_values 1,2,4,6,8 \
-  --regain_compare_methods MinTOLS,MinTVar,MinTShrinkage,FLAP,RandomU,PredictabilityRTR,RegainStagewise,Regain
-```
-
-Example: run one BeijingMultisite experiment with TimesFM 2.5.
-
-```bash
-"$PYTHON_EXE" run_regain.py \
-  --dataset beijingmultisite \
-  --predictor TimesFM \
-  --device cuda \
-  --out_dir outputs/beijingmultisite/TimesFM/transformers/seed_39 \
-  --seed 39 \
-  --timesfm25_backend transformers \
-  --regain_k_values 1,2,4,6,8 \
-  --regain_compare_methods FLAP,RandomU,PredictabilityRTR,RegainStagewise,Regain
-```
-
-Common options:
-
-- `--dataset`: `tourism` or `beijingmultisite`.
-- `--predictor`: `Chronos2` or `TimesFM`.
-- `--chronos2_series_mode`: `series` for independent per-series forecasting or
-  `grouped` for grouped multivariate Chronos-2 forecasting.
-- `--timesfm25_backend`: use `transformers` for the TimesFM 2.5 backend used in
-  the paper experiments.
-- `--regain_k_values`: comma-separated auxiliary-direction budgets. The paper
-  uses `1,2,4,6,8`.
-- `--regain_compare_methods`: comma-separated method list.
-
-When using the multi-seed shell scripts, diagnostic exports are controlled by
-environment variables, for example:
-
-```bash
-REGAIN_EXPORT_DIAGNOSTICS=true \
-REGAIN_DIAG_RANDOM_PROBE_COUNT=64 \
-REGAIN_DIAG_EXPORT_REPR_SEED=42 \
-bash scripts/run_tourism_multiseed.sh
-```
-
-
-## Outputs
-
-A typical single-seed output directory contains:
-
-```text
-outputs/<experiment>/<predictor>/<variant>/seed_<seed>/
-|-- logs/
-|-- params/
-|-- regain_config_<dataset>.json
-|-- regain_summary_<dataset>.csv
-|-- regain_k_sweep_<dataset>.csv
-|-- regain_search_trace_<dataset>.csv
-`-- regain_selected_<dataset>.npz
-```
-
-The most useful files for reading results are:
-
-- `regain_summary_<dataset>.csv`: selected method summaries for one seed.
-- `regain_k_sweep_<dataset>.csv`: performance across auxiliary-direction
-  budgets.
-- `regain_selected_<dataset>.npz`: accepted direction payloads and related
-  arrays.
-- `combined_selected_summary.csv`: multi-seed selected summaries.
-- `combined_k_sweep.csv`: multi-seed direction-budget sweep.
-
-Diagnostics are optional and can be larger:
-
-- `regain_prefix_diagnostics_<dataset>.csv`
-- `regain_candidate_diagnostics_<dataset>.csv`
-- `regain_panel_diagnostics_<dataset>.npz`
-- `combined_prefix_diagnostics.csv`
-- `combined_candidate_diagnostics.csv`
-
-
-## Repository Layout
-
-```text
-regain/
-|-- run_regain.py                  # Single-run CLI entrypoint
-|-- configs/                       # Lightweight reference presets
-|-- data/                          # Processed datasets and data notes
-|-- data_processing/               # Dataset preparation scripts
-|-- data_provider/                 # Dataset loading, splitting, normalization
-|-- regain/                        # Core REGAIN package
-|-- exp/                           # Experiment wrapper utilities
-|-- models/                        # Predictor and reconciliation model pieces
-|-- utils/                         # CLI, runtime, metrics, plotting helpers
-|-- scripts/                       # Multi-seed queues and figure scripts
-|-- tests/                         # Unit tests and smoke checks
-`-- outputs/                       # Runtime outputs and selected result files
-```
-
-Key modules:
-
-- `regain/formulation.py`: `RegainProblem`, split precomputation, candidate
-  evaluation, and numerical reconciliation routines.
-- `regain/geometry.py`: normalized-direction geometry, projections,
-  retractions, and basis helpers.
-- `regain/optimization.py`: stagewise discovery, joint refinement, surrogate
-  construction, and method sweeps.
-- `regain/experiment.py`: high-level experiment orchestration and artifact
-  writing.
-- `regain/predictors.py`: Chronos-2, TimesFM 2.5, and predictor factory code.
-- `data_provider/data_factory.py`: dataset loading, defaults, splitting, and
-  normalization.
-- `utils/cli.py`, `utils/runtime.py`, `utils/metrics.py`: CLI parsing, run
-  logging, and evaluation helpers.
+The adapter tests create tiny random checkpoints locally and check gradients. Each environment skips the other backend's test. The suite also checks the grid and CLI, the raw Beijing conversion, split counts, selection isolation, GLS predictions, resumption and aggregation. These tests do not measure pretrained forecast accuracy.

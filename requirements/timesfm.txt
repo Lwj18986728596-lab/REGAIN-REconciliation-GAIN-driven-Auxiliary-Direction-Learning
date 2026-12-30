@@ -1,0 +1,5 @@
+# Use a separate virtual environment from Chronos-2.
+# This build provides the differentiable TimesFm2_5ModelForPrediction.
+-r common.txt
+transformers==5.5.4
+huggingface-hub==1.7.2

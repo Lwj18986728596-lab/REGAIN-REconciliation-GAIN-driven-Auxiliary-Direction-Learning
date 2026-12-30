@@ -326,9 +326,8 @@ class Chronos2Predictor(nn.Module):
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
             message = (
-                "Chronos-2 backend import failed. Make sure 'chronos-forecasting>=2.1.0' "
-                "is installed, and that torch/torchvision are version-compatible with the "
-                "same build type (cpu vs cuXXX). "
+                "Chronos-2 backend import failed. Install requirements/chronos2.txt "
+                "in a separate environment from TimesFM. "
                 f"Original error: {detail}"
             )
             if "torchvision::nms" in str(error):
@@ -370,7 +369,7 @@ class Chronos2Predictor(nn.Module):
             )
         self.model = Chronos2Model.from_pretrained(
             resolved_model_id,
-            torch_dtype=torch_dtype_value,
+            dtype=torch_dtype_value,
             local_files_only=bool(resolved_local_files_only),
         )
         self.output_patch_size = int(self.model.chronos_config.output_patch_size)
@@ -540,7 +539,6 @@ class TimesFM25Predictor(_FoundationPredictorBase):
             )
 
         should_try_timesfm = requested_backend in {"auto", "timesfm"}
-        timesfm_error = None
         if should_try_timesfm:
             try:
                 from timesfm import configs
@@ -562,26 +560,24 @@ class TimesFM25Predictor(_FoundationPredictorBase):
                 self._timesfm_configs = configs
                 self.backend = "timesfm"
             except Exception as error:
-                timesfm_error = error
+                if requested_backend == "timesfm":
+                    raise ImportError(
+                        "TimesFM 2.5 official backend was requested but could not be initialized."
+                    ) from error
 
         if self.backend is None:
             try:
                 from transformers import TimesFm2_5ModelForPrediction
             except Exception as error:
-                if requested_backend == "timesfm":
-                    raise ImportError(
-                        "TimesFM 2.5 official backend was requested but could not be initialized."
-                    ) from timesfm_error
                 raise ImportError(
-                    "TimesFM 2.5 requires either the official timesfm package "
-                    "(git clone google-research/timesfm && pip install -e .) "
-                    "or a recent transformers package with TimesFm2_5ModelForPrediction."
+                    "TimesFM 2.5 requires TimesFm2_5ModelForPrediction. Install "
+                    "requirements/timesfm.txt in a separate environment from Chronos-2."
                 ) from error
 
             torch_dtype_value = _resolve_torch_dtype(torch_dtype, "timesfm25_torch_dtype")
             self.model = TimesFm2_5ModelForPrediction.from_pretrained(
                 model_id,
-                torch_dtype=torch_dtype_value,
+                dtype=torch_dtype_value,
                 local_files_only=bool(local_files_only),
             )
             self.backend = "transformers"
@@ -610,7 +606,8 @@ class TimesFM25Predictor(_FoundationPredictorBase):
     def _prepare_transformers_context_row(self, row):
         """Ensure per-series context length is compatible with TimesFM patching."""
         context_row = row.to(dtype=self._transformers_input_dtype)
-        patch_len = int(getattr(getattr(self.model, "config", None), "patch_len", 32) or 32)
+        config = self.model.config
+        patch_len = int(getattr(config, "patch_length", getattr(config, "patch_len", 32)))
 
         if self.forecast_context_len is not None:
             requested = max(1, int(self.forecast_context_len))
@@ -618,15 +615,12 @@ class TimesFM25Predictor(_FoundationPredictorBase):
             context_row = context_row[-keep:]
 
         current_len = int(context_row.shape[0])
-        if current_len < patch_len:
-            pad = patch_len - current_len
-            left_value = context_row[:1] if current_len > 0 else torch.zeros(1, dtype=context_row.dtype, device=context_row.device)
-            context_row = torch.cat([left_value.expand(pad), context_row], dim=0)
-            return context_row
-
-        remainder = current_len % patch_len
-        if remainder != 0:
-            context_row = context_row[-(current_len - remainder):]
+        if current_len == 0:
+            raise ValueError("TimesFM needs at least one observation.")
+        # Preserve the whole window, including the partial patch at the left edge.
+        pad = (-current_len) % patch_len
+        if pad:
+            context_row = torch.cat([context_row[:1].expand(pad), context_row], dim=0)
         return context_row
 
     def forward(self, x):
@@ -670,6 +664,8 @@ class TimesFM25Predictor(_FoundationPredictorBase):
                 if context and start_idx < len(context):
                     kwargs["forecast_context_len"] = int(context[start_idx].shape[0])
                 outputs = self.model(**kwargs)
+                if outputs.mean_predictions.shape[1] < self.pred_len:
+                    raise ValueError("TimesFM checkpoint horizon is shorter than pred_len.")
                 point_parts.append(outputs.mean_predictions[:, : self.pred_len].to(dtype=torch.float32))
             point = torch.cat(point_parts, dim=0) if point_parts else torch.zeros((0, self.pred_len), dtype=torch.float32, device=x.device)
         return self._restore_multivariate(point, batch_size, n_series)

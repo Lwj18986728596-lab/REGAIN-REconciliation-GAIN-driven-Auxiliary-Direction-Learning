@@ -4,36 +4,12 @@ set -euo pipefail
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
-if [[ -n "${PYTHON_EXE:-}" ]]; then
-  python_cmd=$PYTHON_EXE
-elif [[ -x "$PROJECT_ROOT/.venv/bin/python" ]]; then
-  python_cmd="$PROJECT_ROOT/.venv/bin/python"
-else
-  python_cmd=python
-fi
-
+python_cmd=${PYTHON_EXE:-python3}
 dataset=${DATASET:-beijingmultisite}
 plot_kind=${PLOT_KIND:-k_sweep}
-
-case "$dataset" in
-  beijingmultisite|beijing|BeijingMultisite)
-    dataset=beijingmultisite
-    default_results_dir="outputs/beijingmultisite"
-    default_settings="Chronos2:series=Chronos2 indep.,Chronos2:grouped=Chronos2 joint,TimesFM:transformers=TimesFM indep."
-    ;;
-  tourism)
-    default_results_dir="outputs/tourism_chronos2"
-    default_settings="Chronos2:grouped=Chronos2 joint"
-    ;;
-  *)
-    default_results_dir="outputs/$dataset"
-    default_settings=""
-    ;;
-esac
-
-results_dir=${RESULTS_DIR:-$default_results_dir}
-out_dir=${OUT_DIR:-"$results_dir/figures"}
-settings=${SETTINGS:-$default_settings}
+results_dir=${RESULTS_DIR:-${1:-outputs/paper}}
+out_dir=${OUT_DIR:-"$results_dir/figures/$dataset"}
+settings=${SETTINGS:-}
 methods=${METHODS:-}
 band=${BAND:-std}
 stem=${STEM:-}
@@ -47,12 +23,13 @@ candidate_csv=${CANDIDATE_CSV:-}
 panel_npz=${PANEL_NPZ:-}
 
 cd "$PROJECT_ROOT"
+[[ -d "$results_dir" ]] || { echo "Run directory missing: $results_dir" >&2; exit 1; }
 mkdir -p "$out_dir"
 
 case "$plot_kind" in
   k_sweep|ksweep|k-sweep)
     args=(
-      -m utils.visualization
+      -m regain.visualization
       k_sweep
       --dataset "$dataset"
       --results_dir "$results_dir"
@@ -68,7 +45,7 @@ case "$plot_kind" in
     ;;
   diagnostics|diagnostic)
     args=(
-      -m utils.visualization
+      -m regain.visualization
       diagnostics
       --dataset "$dataset"
       --results_dir "$results_dir"

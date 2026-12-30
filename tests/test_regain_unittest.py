@@ -3,14 +3,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import torch
 
-from data_provider.data_factory import load_dataset
-from exp import exp_regain as exp_regain_module
-from models.regain import (
+from regain.data import load_dataset, prepare_data_bundle
+from regain import experiment as exp_regain_module
+from regain.formulation import (
     RegainProblem,
     build_direct_gain_surrogate,
     compute_error_metrics,
@@ -22,13 +23,16 @@ from models.regain import (
     spd_project,
     stable_spd_inverse,
 )
-from models.predictors import Chronos2Predictor, _resolve_chronos2_source
+from regain.predictors import _resolve_chronos2_source
 from data_processing.prepare_beijingmultisite_pm25_daily import (
     BEIJINGMULTISITE_STATIONS,
     prepare_beijingmultisite_pm25_daily,
 )
-from utils.visualization import _extract_regain_u
-from utils.cli import build_regain_parser
+from regain.visualization import _extract_regain_u
+from regain.cli import build_regain_parser
+
+
+DATA = Path(__file__).resolve().parents[1] / "data"
 
 
 class RepeatLastForecaster:
@@ -131,7 +135,7 @@ class RegainNumericsTest(unittest.TestCase):
         self.assertGreaterEqual(float(torch.min(eigenvalues).item()), 0.25 - 1e-8)
         self.assertGreaterEqual(calls["count"], 2)
 
-    def test_zero_covariance_channel_uses_relative_variance_floor(self):
+    def test_zero_covariance_channel_uses_paper_q_and_whitening_floors(self):
         length = 24
         time_index = np.arange(length, dtype=np.float32)
         bottom = np.stack(
@@ -155,8 +159,54 @@ class RegainNumericsTest(unittest.TestCase):
 
         self.assertTrue(torch.all(torch.isfinite(q_diag)))
         self.assertTrue(torch.all(torch.isfinite(whitener_diag)))
-        self.assertLess(float(q_diag.max().item() / q_diag.min().item()), 1e9)
-        self.assertLess(float(whitener_diag.max().item() / whitener_diag.min().item()), 1e5)
+        fit = problem.splits["cov"]
+        y_var = problem.y_series[fit.start:fit.end].var(dim=0, correction=1)
+        torch.testing.assert_close(problem.q_matrix, torch.diag(1.0 / (y_var + 1e-8)), rtol=1e-10, atol=1e-12)
+        x_var = problem.bottom_series[fit.start:fit.end].var(dim=0, correction=1)
+        floor = max(1e-8, 1e-4 * float(x_var[x_var > 0].median()))
+        torch.testing.assert_close(whitener_diag, x_var.clamp_min(floor).rsqrt())
+
+    def test_evaluate_candidate_fits_covariance_only_on_fit_segment(self):
+        bottom = np.random.default_rng(63).normal(size=(64, 3))
+        problem = self._make_problem(bottom, split_cov_len=28, split_search_len=12)
+        direction = torch.tensor([[0.75], [0.5], [-0.25]], dtype=problem.dtype)
+        stats = problem.estimate_augmented_stats(u_matrix=direction, split_name="cov")
+        for name in ("search", "val", "test"):
+            with self.subTest(split=name):
+                expected = problem.evaluate_candidate_with_fixed_stats(name, fixed_stats=stats, u_matrix=direction)
+                actual = problem.evaluate_candidate(direction, name)
+                self.assertAlmostEqual(actual["loss"], expected["loss"], places=10)
+                for key in ("K", "R"):
+                    for h in range(problem.pred_len):
+                        torch.testing.assert_close(actual[key][h], stats[key][h])
+
+    def test_complementary_errors_beat_predictability_and_variance_distractors(self):
+        rng = np.random.default_rng(31)
+        series = rng.normal(size=(400, 3)) * [1.0, 1.0, 4.0]
+        natural = rng.normal(size=series.shape) * [1.0, 0.01, 1.0]
+        auxiliary = rng.normal(size=series.shape) * [0.15, 1.0, 4.0]
+        # The most predictable channel repeats its base error exactly.
+        auxiliary[:, 1] = natural[:, 1]
+        oracle = exp_regain_module.SyntheticAuxOracleForecaster(series, {
+            "synthetic_aux_oracle_natural_error": natural,
+            "synthetic_aux_oracle_aux_error_driver": auxiliary,
+        }, pred_len=1)
+        problem = RegainProblem(
+            bottom_series=series, s_matrix=np.eye(3), n_upper=0, seq_len=8, pred_len=1,
+            forecaster=oracle, split_cov_len=180, split_search_len=100,
+        )
+        problem.precompute()
+        gains, losses = [], []
+        for direction in problem.d_inv_half.T:
+            u = direction[:, None]
+            stats = problem.estimate_augmented_stats(u_matrix=u, split_name="cov")
+            result = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=stats, u_matrix=u)
+            gains.append(result["G_emp"])
+            losses.append(problem.evaluate_auxiliary_predictability("search", u_matrix=u)["loss"])
+        self.assertEqual(np.argmin(losses), 1)
+        self.assertEqual(np.argmax(series[:180].var(axis=0)), 2)
+        self.assertEqual(np.argmax(gains), 0)
+        self.assertGreater(gains[0], 0.0)
 
     def test_baseline_path_matches_zero_auxiliary_candidate(self):
         time_index = np.arange(24, dtype=np.float32)
@@ -370,7 +420,7 @@ class RegainNumericsTest(unittest.TestCase):
         self.assertNotIn("joint", phases)
 
     def test_regain_with_joint_refinement_emits_joint_trace(self):
-        import models.regain as regain_module
+        import regain.formulation as regain_module
 
         time_index = np.arange(24, dtype=np.float32)
         bottom = np.stack(
@@ -382,8 +432,6 @@ class RegainNumericsTest(unittest.TestCase):
             axis=1,
         ).astype(np.float32)
         problem = self._make_problem(bottom=bottom, pred_len=2, seq_len=4, split_cov_len=10, split_search_len=6)
-        original_stagewise = regain_module._run_direct_stagewise_restart
-        original_joint = regain_module.run_direct_gain_joint_refinement
 
         def fake_stagewise_restart(problem, current_v, direction_idx, restart_idx, outer_loops, inner_steps, stagewise_lr, generator):
             del restart_idx, outer_loops, inner_steps, stagewise_lr, generator
@@ -410,8 +458,11 @@ class RegainNumericsTest(unittest.TestCase):
                 "trace": [{"phase": "stagewise"}],
             }
 
-        def fake_joint_refinement(problem, v0, max_iter, basis_dim, radius_init_scale, radius_max_scale, radius_min_scale, solver_lr, generator=None):
-            del max_iter, basis_dim, radius_init_scale, radius_max_scale, radius_min_scale, solver_lr, generator
+        def fake_joint_refinement(
+            problem, v0, max_iter, basis_dim, radius_init_scale, radius_max_scale,
+            radius_min_scale, solver_lr, generator=None, inner_steps=5,
+        ):
+            del max_iter, basis_dim, radius_init_scale, radius_max_scale, radius_min_scale, solver_lr, generator, inner_steps
             stats = problem.estimate_augmented_stats(v_matrix=v0, split_name="cov")
             search_eval = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=stats, v_matrix=v0)
             return {
@@ -423,9 +474,10 @@ class RegainNumericsTest(unittest.TestCase):
                 "trace": [{"phase": "joint"}],
             }
 
-        regain_module._run_direct_stagewise_restart = fake_stagewise_restart
-        regain_module.run_direct_gain_joint_refinement = fake_joint_refinement
-        try:
+        with (
+            patch.object(regain_module, "_run_direct_stagewise_restart", side_effect=fake_stagewise_restart) as stage,
+            patch.object(regain_module, "run_direct_gain_joint_refinement", side_effect=fake_joint_refinement) as joint,
+        ):
             selection = run_method_sweep(
                 problem=problem,
                 method_name="Regain",
@@ -444,9 +496,9 @@ class RegainNumericsTest(unittest.TestCase):
                 radius_min_scale=1e-3,
                 direct_gain_basis_dim=2,
             )
-        finally:
-            regain_module._run_direct_stagewise_restart = original_stagewise
-            regain_module.run_direct_gain_joint_refinement = original_joint
+        self.assertEqual(stage.call_count, 2)
+        joint.assert_called_once()
+        self.assertEqual(joint.call_args.kwargs["v0"].shape[1], 1)
         phases = {row["phase"] for row in selection["trace"]}
         self.assertEqual(selection["method"], "Regain")
         self.assertIn("joint", phases)
@@ -669,8 +721,13 @@ class RegainNumericsTest(unittest.TestCase):
 
 
 class RegainInterfaceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out_dir = tmp.name
+
     def test_explicit_mint_aliases_select_standard_mint_variants(self):
-        args = SimpleNamespace(regain_compare_methods=["MinTOLS", "MinTVar", "MinTShrinkage"], out_dir=tempfile.mkdtemp(), device="cpu", seed=42)
+        args = SimpleNamespace(regain_compare_methods=["MinTOLS", "MinTVar", "MinTShrinkage"], out_dir=self.out_dir, device="cpu", seed=42)
         experiment = exp_regain_module.ExpRegain(args)
         methods = experiment._canonical_method_names()
         self.assertEqual(methods, ["MinT-OLS", "MinT-Var", "MinT-Shrinkage"])
@@ -700,55 +757,41 @@ class RegainInterfaceTest(unittest.TestCase):
         self.assertEqual(args.regain_diag_random_probe_count, 17)
         self.assertEqual(args.regain_diag_export_repr_seed, 44)
 
-        synthetic_args = parser.parse_args(
-            [
-                "--dataset",
-                "synthetic_aux",
-                "--predictor",
-                "SyntheticOracle",
-                "--synthetic_aux_scenario",
-                "null",
-                "--synthetic_aux_signal_strength",
-                "0.5",
-            ]
+        tourism_args = parser.parse_args(
+            ["--dataset", "tourism", "--predictor", "TimesFM", "--timesfm25_backend", "transformers",
+             "--seq_len", "24", "--pred_len", "8", "--test_ratio", "0.15"]
         )
-        self.assertEqual(synthetic_args.predictor, "SyntheticOracle")
-        self.assertEqual(synthetic_args.synthetic_aux_scenario, "null")
-        self.assertEqual(synthetic_args.synthetic_aux_n_distractor_aux, 2)
-        self.assertAlmostEqual(synthetic_args.synthetic_aux_signal_strength, 0.5)
+        self.assertIsNone(args.test_ratio)
+        self.assertEqual(tourism_args.predictor, "TimesFM")
+        self.assertEqual(tourism_args.timesfm25_backend, "transformers")
+        self.assertEqual((tourism_args.seq_len, tourism_args.pred_len), (24, 8))
+        self.assertAlmostEqual(tourism_args.test_ratio, 0.15)
 
-    def test_synthetic_aux_gain_surface_metadata(self):
-        args = SimpleNamespace(
-            synthetic_aux_total_steps=96,
-            synthetic_aux_n_bottom=8,
-            synthetic_aux_n_true_aux=2,
-            synthetic_aux_n_distractor_aux=2,
-            synthetic_aux_scenario="gain_surface",
-            synthetic_aux_signal_strength=1.0,
-            synthetic_aux_ar_phi=0.65,
-        )
-        series, s_matrix, meta = load_dataset(args, "synthetic_aux")
-        self.assertEqual(series.shape, (96, 8))
-        self.assertTrue(np.allclose(s_matrix, np.eye(8, dtype=np.float32)))
-        self.assertEqual(meta["synthetic_aux_truth_source"], "frozen_oracle_gain_surface")
-        self.assertEqual(meta["synthetic_aux_role_labels"][:4], ["true_gain_1", "true_gain_2", "predictability_distractor", "pca_distractor"])
-        gains = np.asarray(meta["synthetic_aux_oracle_true_gain_diag"], dtype=np.float64)
-        self.assertGreater(gains[0], gains[3])
-        self.assertGreater(gains[1], gains[3])
-        self.assertLess(gains[2], gains[3])
-        self.assertGreater(meta["synthetic_aux_series_variance_diag"][3], meta["synthetic_aux_series_variance_diag"][0])
+    def test_tourism_public_hierarchy_and_monthly_index(self):
+        args = SimpleNamespace(bts_tour_path=DATA / "bts_tourism.csv", S_tour_path=DATA / "S_tourism.csv")
+        series, matrix, meta = load_dataset(args, "tourism")
+        self.assertEqual(series.shape, (240, 76))
+        self.assertTrue(np.isfinite(series).all())
+        self.assertEqual(matrix.shape, (111, 76))
+        self.assertEqual(meta["n_upper"], 35)
+        self.assertTrue(meta["has_observed_upper"])
+        self.assertEqual(meta["hierarchy_source"], "provided")
+        np.testing.assert_array_equal(matrix[-76:], np.eye(76))
+        np.testing.assert_array_equal(matrix[0], np.ones(76))
+        time = pd.read_csv(args.bts_tour_path, usecols=["Time"])["Time"]
+        # English month names in the source CSV should not depend on system locale.
+        months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        self.assertEqual(time.tolist(), [f"{year} {month}" for year in range(1998, 2018) for month in months])
 
     def test_synthetic_oracle_forecaster_matches_planted_residuals(self):
-        args = SimpleNamespace(
-            synthetic_aux_total_steps=80,
-            synthetic_aux_n_bottom=6,
-            synthetic_aux_n_true_aux=2,
-            synthetic_aux_n_distractor_aux=2,
-            synthetic_aux_scenario="gain_surface",
-            synthetic_aux_signal_strength=1.0,
-            synthetic_aux_ar_phi=0.65,
-        )
-        series, _, meta = load_dataset(args, "synthetic_aux")
+        # Use a local fixture. The two released datasets have no planted errors.
+        rng = np.random.default_rng(42)
+        series = rng.normal(size=(80, 6))
+        meta = {
+            "synthetic_aux_oracle_natural_error": rng.normal(size=series.shape),
+            "synthetic_aux_oracle_aux_error_driver": rng.normal(size=series.shape),
+            "synthetic_aux_true_directions": np.array([[0.6], [0.8], [0.0], [0.0], [0.0], [0.0]]),
+        }
         forecaster = exp_regain_module.SyntheticAuxOracleForecaster(series, meta, pred_len=1, device="cpu")
         context_indices = torch.as_tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.long)
         target_indices = context_indices[:, -1:] + 1
@@ -764,137 +807,49 @@ class RegainInterfaceTest(unittest.TestCase):
         aux_error = torch.as_tensor(meta["synthetic_aux_oracle_aux_error_driver"], dtype=torch.float64)[target_indices] @ true_u
         self.assertTrue(torch.allclose(target_bottom @ true_u - aux_pred, aux_error, atol=1e-5, rtol=1e-5))
 
-    def test_base_forecast_selection_uses_observed_hierarchy_labels(self):
-        class DummyForecaster:
+    def _base_forecast_selections(self, has_observed_upper):
+        class DummyForecaster(RepeatLastForecaster):
             def __init__(self, experiment, predictor_name, mode="joint", foundation_series_mode=None):
-                del experiment, predictor_name, foundation_series_mode
+                super().__init__(experiment.args.pred_len)
                 self.mode = mode
-                self.used_math_sdpa = False
 
             def preflight(self, n_series, seq_len):
-                del n_series, seq_len
+                pass
 
             def supports_joint_interaction(self, n_series):
-                del n_series
-                return self.mode == "joint"
-
-            def forecast(self, series_matrix, context_indices, allow_grad=False, create_graph=False):
-                del allow_grad, create_graph
-                series_matrix = torch.as_tensor(series_matrix, dtype=torch.float32)
-                context_indices = torch.as_tensor(context_indices, dtype=torch.long)
-                context = series_matrix[context_indices]
-                return context[:, -1:, :].repeat(1, 2, 1)
-
-        args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
-            device="cpu",
-            seed=7,
-            predictor="Chronos2",
-            seq_len=4,
-            pred_len=2,
-            batch_size=8,
-            chronos2_series_mode="grouped",
-        )
-        experiment = exp_regain_module.ExpRegain(args)
-        bottom = np.stack(
-            [
-                np.linspace(1.0, 4.0, 24, dtype=np.float32),
-                np.linspace(2.0, 5.0, 24, dtype=np.float32),
-                np.linspace(3.0, 6.0, 24, dtype=np.float32),
-            ],
-            axis=1,
-        ).astype(np.float32)
-        problem = RegainNumericsTest._make_problem(
-            bottom=bottom,
-            pred_len=2,
-            seq_len=4,
-            split_cov_len=10,
-            split_search_len=6,
-        )
-        original_forecaster = exp_regain_module.FrozenPredictorForecaster
-        exp_regain_module.FrozenPredictorForecaster = DummyForecaster
-        try:
-            bundle = SimpleNamespace(meta={"has_observed_upper": True})
-            selections = experiment._collect_base_forecast_selections(bundle, problem, DummyForecaster(experiment, "Chronos2"))
-        finally:
-            exp_regain_module.FrozenPredictorForecaster = original_forecaster
-        self.assertEqual(
-            set(selections),
-            {
-                "Base forecast (univariate bottom->all)",
-                "Base forecast (multivariate bottom->all)",
-            },
-        )
-
-    def test_base_forecast_selection_uses_all_series_labels_for_proxy_hierarchy(self):
-        class DummyForecaster:
-            def __init__(self, experiment, predictor_name, mode="joint", foundation_series_mode=None):
-                del experiment, predictor_name, foundation_series_mode
-                self.mode = mode
-                self.used_math_sdpa = False
-
-            def preflight(self, n_series, seq_len):
-                del n_series, seq_len
-
-            def supports_joint_interaction(self, n_series):
-                del n_series
                 return self.mode == "joint"
 
             def supports_multivariate_all_output(self, n_series):
-                del n_series
                 return self.mode == "joint"
 
-            def forecast(self, series_matrix, context_indices, allow_grad=False, create_graph=False):
-                del allow_grad, create_graph
-                series_matrix = torch.as_tensor(series_matrix, dtype=torch.float32)
-                context_indices = torch.as_tensor(context_indices, dtype=torch.long)
-                context = series_matrix[context_indices]
-                return context[:, -1:, :].repeat(1, 2, 1)
-
         args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
-            device="cpu",
-            seed=7,
-            predictor="Chronos2",
-            seq_len=4,
-            pred_len=2,
-            batch_size=8,
-            chronos2_series_mode="grouped",
+            out_dir=self.out_dir, device="cpu", seed=7, predictor="Chronos2",
+            seq_len=4, pred_len=2, batch_size=8, chronos2_series_mode="grouped",
         )
         experiment = exp_regain_module.ExpRegain(args)
-        bottom = np.stack(
-            [
-                np.linspace(1.0, 4.0, 24, dtype=np.float32),
-                np.linspace(2.0, 5.0, 24, dtype=np.float32),
-                np.linspace(3.0, 6.0, 24, dtype=np.float32),
-            ],
-            axis=1,
-        ).astype(np.float32)
-        problem = RegainNumericsTest._make_problem(
-            bottom=bottom,
-            pred_len=2,
-            seq_len=4,
-            split_cov_len=10,
-            split_search_len=6,
-        )
-        original_forecaster = exp_regain_module.FrozenPredictorForecaster
-        exp_regain_module.FrozenPredictorForecaster = DummyForecaster
-        try:
-            bundle = SimpleNamespace(meta={"has_observed_upper": False})
-            selections = experiment._collect_base_forecast_selections(bundle, problem, DummyForecaster(experiment, "Chronos2"))
-        finally:
-            exp_regain_module.FrozenPredictorForecaster = original_forecaster
+        bottom = np.arange(72, dtype=np.float32).reshape(24, 3)
+        problem = RegainNumericsTest._make_problem(bottom=bottom)
+        bundle = SimpleNamespace(meta={"has_observed_upper": has_observed_upper})
+        with patch.object(exp_regain_module, "FrozenPredictorForecaster", DummyForecaster):
+            return experiment._collect_base_forecast_selections(
+                bundle, problem, DummyForecaster(experiment, "Chronos2")
+            )
+
+    def test_base_forecast_selection_uses_observed_hierarchy_labels(self):
         self.assertEqual(
-            set(selections),
-            {
-                "Base forecast (univariate all-series)",
-                "Base forecast (multivariate all-series)",
-            },
+            set(self._base_forecast_selections(True)),
+            {"Base forecast (univariate bottom->all)", "Base forecast (multivariate bottom->all)"},
+        )
+
+    def test_base_forecast_selection_uses_all_series_labels_for_proxy_hierarchy(self):
+        self.assertEqual(
+            set(self._base_forecast_selections(False)),
+            {"Base forecast (univariate all-series)", "Base forecast (multivariate all-series)"},
         )
 
     def test_problem_split_bounds_follow_dataset_boundaries(self):
         args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
+            out_dir=self.out_dir,
             device="cpu",
             seed=7,
             predictor="Chronos2",
@@ -911,14 +866,17 @@ class RegainInterfaceTest(unittest.TestCase):
             test=np.zeros((8, 3), dtype=np.float32),
         )
         bounds = experiment._build_problem_split_bounds(bundle, total_steps=34)
-        self.assertEqual(bounds["cov"], (0, 6))
-        self.assertEqual(bounds["search"], (6, 20))
+        # Both flags are relative weights. 20 * 6 / (6 + 5) rounds to 11.
+        self.assertEqual(bounds["cov"], (0, 11))
+        self.assertEqual(bounds["search"], (11, 20))
+        args.regain_split_cov_len, args.regain_split_search_len = 12, 10
+        self.assertEqual(experiment._build_problem_split_bounds(bundle, total_steps=34), bounds)
         self.assertEqual(bounds["val"], (20, 26))
         self.assertEqual(bounds["test"], (26, 34))
 
     def test_problem_split_bounds_default_to_train_ratio_partition(self):
         args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
+            out_dir=self.out_dir,
             device="cpu",
             seed=7,
             dataset="tourism",
@@ -941,55 +899,41 @@ class RegainInterfaceTest(unittest.TestCase):
         self.assertEqual(bounds["val"], (200, 260))
         self.assertEqual(bounds["test"], (260, 340))
 
-    def test_problem_split_bounds_beijingmultisite_defaults_to_safer_train_ratio_partition(self):
-        args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
-            device="cpu",
-            seed=7,
-            dataset="beijingmultisite",
-            predictor="Chronos2",
-            seq_len=4,
-            pred_len=2,
-            batch_size=8,
-            regain_split_cov_len=108,
-            regain_split_search_len=60,
-        )
+    def _check_paper_split(self, dataset, context, horizon, val_ratio, weights, endpoints, origins):
+        args = build_regain_parser().parse_args([
+            "--dataset", dataset, "--device", "cpu", "--out_dir", self.out_dir,
+            "--bts_tour_path", str(DATA / "bts_tourism.csv"), "--S_tour_path", str(DATA / "S_tourism.csv"),
+            "--beijingmultisite_path", str(DATA / "BeijingMultisitePM25Daily.csv"),
+            "--seq_len", str(context), "--pred_len", str(horizon),
+            "--train_ratio", "0.70", "--val_ratio", str(val_ratio),
+            "--regain_split_cov_len", str(weights[0]), "--regain_split_search_len", str(weights[1]),
+        ])
+        bundle = prepare_data_bundle(args, dataset)
         experiment = exp_regain_module.ExpRegain(args)
-        bundle = SimpleNamespace(
-            train=np.zeros((6528, 3), dtype=np.float32),
-            val=np.zeros((932, 3), dtype=np.float32),
-            test=np.zeros((1866, 3), dtype=np.float32),
+        bounds = experiment._build_problem_split_bounds(bundle, total_steps=bundle.meta["T"])
+        split_names = ("cov", "search", "val", "test")
+        self.assertEqual(bounds, dict(zip(split_names, zip((0, *endpoints[:-1]), endpoints))))
+        problem = RegainProblem(
+            bottom_series=np.concatenate([bundle.train, bundle.val, bundle.test]),
+            s_matrix=bundle.S0, n_upper=bundle.meta["n_upper"], seq_len=context, pred_len=horizon,
+            forecaster=RepeatLastForecaster(horizon), split_bounds=bounds, device="cpu",
         )
-        bounds = experiment._build_problem_split_bounds(bundle, total_steps=9326)
-        self.assertEqual(bounds["cov"], (0, 5092))
-        self.assertEqual(bounds["search"], (5092, 6528))
-        self.assertEqual(bounds["val"], (6528, 7460))
-        self.assertEqual(bounds["test"], (7460, 9326))
+        for split_name, count in zip(split_names, origins):
+            split = problem.splits[split_name]
+            self.assertEqual(len(split.origins), count)
+            self.assertTrue(torch.all(split.context_indices[:, -1] < split.target_indices[:, 0]))
+            self.assertGreaterEqual(int(split.target_indices.min()), split.start)
+            self.assertLess(int(split.target_indices.max()), split.end)
 
-    def test_problem_split_bounds_nn5_daily_uses_nonhierarchical_partition(self):
-        args = SimpleNamespace(
-            out_dir=tempfile.mkdtemp(),
-            device="cpu",
-            seed=7,
-            dataset="nn5_daily",
-            predictor="Chronos2",
-            seq_len=4,
-            pred_len=2,
-            batch_size=8,
-            regain_split_cov_len=108,
-            regain_split_search_len=60,
+    def test_tourism_paper_origin_counts(self):
+        self._check_paper_split(
+            "tourism", 24, 8, 0.15, (108, 60), (108, 168, 204, 240), (77, 52, 28, 28),
         )
-        experiment = exp_regain_module.ExpRegain(args)
-        bundle = SimpleNamespace(
-            train=np.zeros((553, 3), dtype=np.float32),
-            val=np.zeros((79, 3), dtype=np.float32),
-            test=np.zeros((159, 3), dtype=np.float32),
+
+    def test_beijing_paper_origin_counts(self):
+        self._check_paper_split(
+            "beijingmultisite", 30, 7, 0.10, (78, 22), (797, 1022, 1168, 1461), (761, 218, 139, 286),
         )
-        bounds = experiment._build_problem_split_bounds(bundle, total_steps=791)
-        self.assertEqual(bounds["cov"], (0, 431))
-        self.assertEqual(bounds["search"], (431, 553))
-        self.assertEqual(bounds["val"], (553, 632))
-        self.assertEqual(bounds["test"], (632, 791))
 
     def test_summary_row_exports_reported_channel_metrics_per_column(self):
         eval_stub = {
@@ -1141,7 +1085,17 @@ class RegainInterfaceTest(unittest.TestCase):
             self.assertAlmostEqual(float(u_matrix[0, 1]), -2.0, places=6)
 
 
-class ChronosSourceResolutionTest(unittest.TestCase):
+class BeijingDataTest(unittest.TestCase):
+    def test_committed_daily_table_matches_hourly_observations(self):
+        hourly = DATA / "beijing+multi+site+air+quality+data" / "PRSA_Data_20130301-20170228"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rebuilt = Path(tmp_dir) / "daily.csv"
+            stats = prepare_beijingmultisite_pm25_daily(hourly, rebuilt)
+            self.assertEqual(stats["n_days"], 1461)
+            self.assertEqual(sum(stats["missing_counts"].values()), 65)
+            pd.testing.assert_frame_equal(pd.read_csv(rebuilt), pd.read_csv(DATA / "BeijingMultisitePM25Daily.csv"))
+
+
     def test_beijingmultisite_load_uses_identity_hierarchy_and_fills_missing_values(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             beijingmultisite_path = Path(tmp_dir) / "BeijingMultisitePM25Daily.csv"
@@ -1178,32 +1132,24 @@ class ChronosSourceResolutionTest(unittest.TestCase):
             self.assertEqual(meta["beijingmultisite_stations"], BEIJINGMULTISITE_STATIONS)
             self.assertAlmostEqual(float(series[1, 0]), 1.0, places=8)
 
-    def test_nn5_daily_load_uses_identity_hierarchy_and_fills_missing_values(self):
+    def test_beijing_long_format_fills_leading_interior_and_empty_series(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            nn5_daily_path = Path(tmp_dir) / "nn5_daily_dataset_wide.csv"
-            pd.DataFrame(
-                {
-                    "timestamp": ["1996-03-18", "1996-03-19", "1996-03-20"],
-                    "T1": [1.0, np.nan, 3.0],
-                    "T2": [4.0, 5.0, 6.0],
-                    "T3": [7.0, 8.0, 9.0],
-                }
-            ).to_csv(nn5_daily_path, index=False)
-
-            args = SimpleNamespace(nn5_daily_path=str(nn5_daily_path), seed=42)
-            series, s_matrix, meta = load_dataset(args, "nn5_daily")
-
-            self.assertEqual(series.shape, (3, 3))
-            self.assertTrue(np.all(np.isfinite(series)))
-            self.assertTrue(np.allclose(s_matrix, np.eye(3, dtype=np.float32)))
-            self.assertEqual(meta["n"], 3)
-            self.assertEqual(meta["N"], 3)
-            self.assertEqual(meta["n_upper"], 0)
-            self.assertFalse(meta["has_observed_upper"])
-            self.assertEqual(meta["hierarchy_source"], "identity")
-            self.assertEqual(meta["channel_names"], ["T1", "T2", "T3"])
-            self.assertEqual(meta["nn5_daily_channels"], ["T1", "T2", "T3"])
-            self.assertAlmostEqual(float(series[1, 0]), 1.0, places=8)
+            path = Path(tmp_dir) / "beijing.csv"
+            frame = pd.DataFrame({
+                "date": ["2024-01-01", "2024-01-02", "2024-01-03"],
+                **{name: [1.0, 2.0, 3.0] for name in BEIJINGMULTISITE_STATIONS},
+            })
+            frame["Changping"] = [np.nan, 2.0, 3.0]
+            frame["Dingling"] = [1.0, np.nan, 3.0]
+            frame["Dongsi"] = np.nan
+            frame.melt(id_vars="date", var_name="cols", value_name="data").to_csv(path, index=False)
+            series, matrix, meta = load_dataset(SimpleNamespace(beijingmultisite_path=path), "beijingmultisite")
+            self.assertEqual(series.shape, (3, 12))
+            self.assertEqual(meta["channel_names"], BEIJINGMULTISITE_STATIONS)
+            np.testing.assert_array_equal(matrix, np.eye(12))
+            np.testing.assert_array_equal(series[:, 1], [2.0, 2.0, 3.0])
+            np.testing.assert_array_equal(series[:, 2], [1.0, 1.0, 3.0])
+            np.testing.assert_array_equal(series[:, 3], np.zeros(3))
 
     def test_prepare_beijingmultisite_pm25_daily_aggregates_expected_wide_table(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1276,6 +1222,8 @@ class ChronosSourceResolutionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_beijingmultisite_pm25_daily(input_dir=input_dir, output_path=output_path)
 
+
+class ChronosSourceResolutionTest(unittest.TestCase):
     def test_invalid_local_pointer_falls_back_to_remote(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             local_dir = Path(tmp_dir) / "amazon-chronos-2"
@@ -1300,34 +1248,6 @@ class ChronosSourceResolutionTest(unittest.TestCase):
                     _resolve_chronos2_source("amazon/chronos-2", True)
             finally:
                 os.chdir(previous_cwd)
-
-    def test_chronos2_math_sdpa_supports_second_order_when_local_checkpoint_exists(self):
-        try:
-            from torch.nn.attention import SDPBackend, sdpa_kernel
-        except Exception:
-            self.skipTest("torch.nn.attention.sdpa_kernel is unavailable.")
-
-        resolved_model_id, local_only, _ = _resolve_chronos2_source("amazon/chronos-2", False)
-        if not local_only:
-            self.skipTest("No local Chronos2 checkpoint available.")
-
-        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        model = Chronos2Predictor(
-            seq_len=16,
-            pred_len=4,
-            n_series=2,
-            model_id=resolved_model_id,
-            torch_dtype="float32",
-            local_files_only=True,
-            series_mode="grouped",
-        ).to(device)
-        x = torch.randn(1, 16, 2, device=device, requires_grad=True)
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            y = model(x)
-            first_grad = torch.autograd.grad(y.sum(), x, create_graph=True)[0]
-            vector = torch.randn_like(first_grad)
-            hvp = torch.autograd.grad((first_grad * vector).sum(), x, retain_graph=False)[0]
-        self.assertTrue(torch.isfinite(hvp).all().item())
 
 
 if __name__ == "__main__":

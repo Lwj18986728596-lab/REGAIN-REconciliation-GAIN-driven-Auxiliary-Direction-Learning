@@ -81,24 +81,17 @@ def shrink_cov(covariance, num_samples=None, lam=None, eps=1e-6):
 
 
 def ledoit_wolf_cov(matrix, eps=1e-6):
-    """Estimate a Ledoit-Wolf shrinkage covariance, with a deterministic fallback."""
-    if matrix.ndim != 2:
-        raise ValueError(f"ledoit_wolf_cov expects a 2D matrix, got shape={tuple(matrix.shape)}")
+    """Fit the pooled estimator without silently switching to another method."""
+    from sklearn.covariance import LedoitWolf
+
+    if matrix.ndim != 2 or matrix.shape[0] < 2:
+        raise ValueError("Ledoit-Wolf requires at least two residual vectors")
+    if not matrix.shape[1]:
+        return matrix.new_empty((0, 0))
     dim = int(matrix.shape[1])
-    if dim == 0:
-        return torch.zeros((0, 0), dtype=matrix.dtype, device=matrix.device)
-    if int(matrix.shape[0]) <= 1:
-        return torch.eye(dim, dtype=matrix.dtype, device=matrix.device)
-
-    try:
-        from sklearn.covariance import LedoitWolf
-
-        covariance_np = LedoitWolf().fit(matrix.detach().to(device="cpu", dtype=torch.float64).numpy()).covariance_
-        covariance = torch.as_tensor(covariance_np, dtype=matrix.dtype, device=matrix.device)
-    except Exception:
-        sample = sample_cov(matrix)
-        diagonal = torch.diag(torch.diag(sample))
-        covariance = 0.5 * diagonal + 0.5 * sample
+    values = matrix.detach().to(device="cpu", dtype=torch.float64).numpy()
+    covariance = torch.as_tensor(LedoitWolf(store_precision=False).fit(values).covariance_,
+                                 dtype=matrix.dtype, device=matrix.device)
 
     covariance = 0.5 * (covariance + covariance.T)
     trace_scale = torch.trace(covariance).abs() / float(max(1, dim))
@@ -255,6 +248,12 @@ def stable_spd_inverse(matrix, relative_floor=1e-6, absolute_floor=1e-8):
     eigenvalues = torch.maximum(eigenvalues, floor.to(dtype=eigenvalues.dtype, device=eigenvalues.device))
     inverse = (eigenvectors * torch.reciprocal(eigenvalues).unsqueeze(0)) @ eigenvectors.T
     return 0.5 * (inverse + inverse.T)
+
+
+def gls_inverse(precision):
+    """Apply the paper's trace-scaled ridge even when the matrix is SPD."""
+    ridge = 1e-6 * torch.trace(precision) / precision.shape[0]
+    return stable_spd_inverse(precision + ridge * _eye_like(precision))
 
 
 def proj_tangent(v_matrix, z_matrix):
@@ -578,9 +577,7 @@ class RegainProblem:
         cov_all = self.y_series[self.splits["cov"].start : self.splits["cov"].end]
         series_cov = sample_cov(cov_all)
         variances = torch.diag(series_cov)
-        variance_floor = self._variance_floor(variances)
-        inv_diag = 1.0 / torch.clamp(variances, min=variance_floor)
-        return torch.diag(inv_diag)
+        return torch.diag(1.0 / (variances + 1e-8))
 
     def _build_diagonal_whitener(self):
         cov_bottom = self.bottom_series[self.splits["cov"].start : self.splits["cov"].end]
@@ -591,7 +588,7 @@ class RegainProblem:
 
     @staticmethod
     def _variance_floor(variances, relative_floor=1e-4, absolute_floor=1e-8):
-        """Cap inverse-variance weights so low-variance channels cannot dominate Q."""
+        """Keep the diagonal whitener finite on low-variance bottom series."""
         finite_positive = variances[torch.isfinite(variances) & (variances > 0)]
         absolute = torch.as_tensor(absolute_floor, dtype=variances.dtype, device=variances.device)
         if finite_positive.numel() == 0:
@@ -670,32 +667,19 @@ class RegainProblem:
             split.yhat_nat = self._forecast(self.y_series, split.context_indices).to(dtype=self.dtype, device=self.device)
 
     def _precompute_baseline_statistics(self):
-        cov_split = self.splits["cov"]
-        for horizon_idx in range(self.pred_len):
-            natural_residual = cov_split.target_all[:, horizon_idx, :] - cov_split.yhat_nat[:, horizon_idx, :]
-            wyy_h = ledoit_wolf_cov(natural_residual)
-            wyy_h = spd_project(wyy_h, _floor_from_trace(wyy_h, self.n_all))
-            self.wyy.append(wyy_h)
-
+        # One pooled fit supplies the comparator, analytic gains and the MINT row.
+        stats = self.estimate_natural_reconciliation_stats(
+            variant="shrinkage", split_name="cov", pool_horizons=True,
+        )
+        self.wyy = stats["W"]
         if self.has_identity_hierarchy:
-            self.p0 = [self.eye_bottom.clone() for _ in range(self.pred_len)]
+            # Beijing BASE is the unmodified oracle forecast.
+            self.p0 = [self.eye_bottom] * self.pred_len
+            self.sigma0 = self.wyy
         else:
-            baseline_stats = self.estimate_natural_reconciliation_stats(
-                variant="shrinkage",
-                split_name="cov",
-                pool_horizons=True,
-            )
-            self.p0 = [p_h.clone() for p_h in baseline_stats["P"]]
-
-        baseline_cov = self._evaluate_baseline_split("cov", store_bottom=True)
-        pred_bottom_by_h = baseline_cov.pop("pred_bottom_by_h")
-        for horizon_idx in range(self.pred_len):
-            residual = cov_split.target_bottom[:, horizon_idx, :] - pred_bottom_by_h[horizon_idx]
-            sigma0_h = ledoit_wolf_cov(residual)
-            sigma0_h = spd_project(sigma0_h, _floor_from_trace(sigma0_h, self.n_bottom))
-            self.sigma0.append(sigma0_h)
-        baseline_cov["Sigma"] = list(self.sigma0)
-        self.baseline["cov"] = baseline_cov
+            self.p0 = stats["P"]
+            self.sigma0 = stats["Sigma"]
+        self.baseline["cov"] = self._evaluate_baseline_split("cov", store_bottom=False)
 
         for split_name in ["search", "val", "test"]:
             self.baseline[split_name] = self._evaluate_baseline_split(split_name, store_bottom=False)
@@ -817,24 +801,15 @@ class RegainProblem:
         ey = (split.target_all - split.yhat_nat).reshape(-1, self.n_all)
         ec = (split.target_bottom @ u_detached - chat).reshape(-1, k)
 
-        wyy_pooled = ledoit_wolf_cov(ey)
-        wyy_pooled = spd_project(wyy_pooled, _floor_from_trace(wyy_pooled, self.n_all))
-        k_pooled = sample_cross_cov(ey, ec)
-        r_pooled = ledoit_wolf_cov(ec)
-        r_pooled = psd_project(r_pooled, _floor_from_trace(r_pooled, k))
-
-        w_full = torch.cat(
-            [
-                torch.cat([wyy_pooled, k_pooled], dim=1),
-                torch.cat([k_pooled.T, r_pooled], dim=1),
-            ],
-            dim=0,
-        )
+        # One shrinkage intensity for the joint natural + auxiliary residuals.
+        w_full = ledoit_wolf_cov(torch.cat((ey, ec), dim=1))
         w_full = spd_project(w_full, _floor_from_trace(w_full, self.n_all + k))
+        k_pooled = w_full[:self.n_all, self.n_all:]
+        r_pooled = w_full[self.n_all:, self.n_all:]
 
         w_inv_h = torch.linalg.solve(w_full, h_aug)
         precision = h_aug.T @ w_inv_h
-        sigma_shared = stable_spd_inverse(precision)
+        sigma_shared = gls_inverse(precision)
 
         return {
             "split": str(split_name),
@@ -906,7 +881,7 @@ class RegainProblem:
 
         w_inv_h = torch.linalg.solve(w_full, h_aug)
         precision = h_aug.T @ w_inv_h
-        sigma_h = stable_spd_inverse(precision)
+        sigma_h = gls_inverse(precision)
 
         return {
             "split": str(split_name),
@@ -1136,6 +1111,10 @@ class RegainProblem:
             raise ValueError(f"Unknown natural reconciliation variant: {variant}")
 
         split_key = str(split_name).strip().lower()
+        if (variant_key == "shrinkage" and split_key == "cov" and pool_horizons
+                and self.wyy and not self.has_identity_hierarchy):
+            return {"split": split_key, "variant": variant_key,
+                    "W": self.wyy, "Sigma": self.sigma0, "P": self.p0}
         w_blocks = []
         sigma_blocks = []
         p_blocks = []
@@ -1144,12 +1123,14 @@ class RegainProblem:
         def build_weight(residual, horizon_idx=None):
             if variant_key == "ols":
                 return eye_all
-            if variant_key == "full_cov" and horizon_idx is not None and split_key == "cov" and not pool_horizons:
-                return self.wyy[horizon_idx].to(dtype=self.dtype, device=self.device)
             if variant_key == "wls_diag":
                 cov_h = ledoit_wolf_cov(residual)
                 w_h = torch.diag(torch.diag(cov_h))
-            elif variant_key == "shrinkage":
+            elif variant_key == "shrinkage" or (
+                variant_key == "full_cov" and split_key == "cov" and horizon_idx is not None
+            ):
+                # The legacy horizon-specific estimator uses its own residuals.
+                # self.wyy now stores the pooled covariance of the paper baseline.
                 w_h = ledoit_wolf_cov(residual)
             else:
                 cov_h = sample_cov(residual)
@@ -1159,7 +1140,7 @@ class RegainProblem:
         def append_projection(w_h):
             w_inv_s = torch.linalg.solve(w_h, self.S)
             precision = self.S.T @ w_inv_s
-            sigma_h = stable_spd_inverse(precision)
+            sigma_h = gls_inverse(precision)
             p_h = sigma_h @ w_inv_s.T
             w_blocks.append(w_h)
             sigma_blocks.append(sigma_h)
@@ -1170,7 +1151,7 @@ class RegainProblem:
             w_shared = build_weight(residual)
             w_inv_s = torch.linalg.solve(w_shared, self.S)
             precision = self.S.T @ w_inv_s
-            sigma_shared = stable_spd_inverse(precision)
+            sigma_shared = gls_inverse(precision)
             p_shared = sigma_shared @ w_inv_s.T
             for _ in range(self.pred_len):
                 w_blocks.append(w_shared)
@@ -1272,12 +1253,13 @@ class RegainProblem:
         true_all_rows = []
         sigma_blocks = []
 
+        # The same GLS map applies at every horizon for a pooled covariance.
         for horizon_idx in range(self.pred_len):
-            w_full = fixed_stats["W"][horizon_idx].to(dtype=self.dtype, device=self.device)
-            w_inv_h = torch.linalg.solve(w_full, h_aug)
-            precision = h_aug.T @ w_inv_h
-            sigma_h = stable_spd_inverse(precision)
-            recon_map = sigma_h @ w_inv_h.T
+            if horizon_idx == 0 or fixed_stats.get("mode") != "pooled_horizons":
+                w_full = fixed_stats["W"][horizon_idx].to(dtype=self.dtype, device=self.device)
+                w_inv_h = torch.linalg.solve(w_full, h_aug)
+                sigma_h = gls_inverse(h_aug.T @ w_inv_h)
+                recon_map = sigma_h @ w_inv_h.T
 
             z_hat = torch.cat([split.yhat_nat[:, horizon_idx, :], chat[:, horizon_idx, :]], dim=1)
             pred_bottom = z_hat @ recon_map.T
@@ -1470,7 +1452,7 @@ class RegainProblem:
                 "Sigma": list(self.sigma0),
             }
 
-        fixed_stats = self.estimate_augmented_stats(u_matrix=u_matrix, split_name=str(split_name))
+        fixed_stats = self.estimate_augmented_stats(u_matrix=u_matrix, split_name="cov")
         result = self.evaluate_candidate_with_fixed_stats(
             split_name=str(split_name),
             fixed_stats=fixed_stats,
@@ -1509,7 +1491,7 @@ class RegainProblem:
             w_full = fixed_stats["W"][horizon_idx].to(dtype=self.dtype, device=self.device)
             w_inv_h = torch.linalg.solve(w_full, h_aug)
             precision = h_aug.T @ w_inv_h
-            sigma_h = stable_spd_inverse(precision)
+            sigma_h = gls_inverse(precision)
             recon_map = sigma_h @ w_inv_h.T
 
             z_hat = torch.cat([split.yhat_nat[:, horizon_idx, :], chat[:, horizon_idx, :]], dim=1)
@@ -1736,12 +1718,13 @@ def _run_direct_stagewise_restart(
     best_v = candidate_v.detach().clone()
     best_stats = problem.estimate_augmented_stats(v_matrix=candidate_v, split_name="cov")
     best_search_eval = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=best_stats, v_matrix=candidate_v)
+    candidate_stats = best_stats
     prev_search_gain = float(best_search_eval["G_emp"])
     total_candidate_evals = 1
     trace_rows = []
 
     for outer_idx in range(1, int(max(1, outer_loops)) + 1):
-        fixed_stats = problem.estimate_augmented_stats(v_matrix=candidate_v, split_name="cov")
+        fixed_stats = candidate_stats
         for _ in range(int(max(1, inner_steps))):
             v_var = candidate_v.detach().clone().requires_grad_(True)
             objective = problem.direct_gain_objective(
@@ -1750,9 +1733,13 @@ def _run_direct_stagewise_restart(
                 fixed_stats=fixed_stats,
                 create_graph=False,
             )["G_emp"]
-            grad_r = _riemannian_gradient(v_var, objective, create_graph=False)
-            grad_dir = grad_r[:, -1:]
+            # Only the last column moves. Project onto the sphere orthogonal
+            # to all columns, including the already accepted directions.
+            grad_e = torch.autograd.grad(objective, v_var)[0][:, -1:]
+            grad_dir = grad_e - v_var @ (v_var.T @ grad_e)
             grad_norm = torch.norm(grad_dir)
+            if not torch.isfinite(grad_norm):
+                raise FloatingPointError("Non-finite stagewise gradient")
             if grad_norm <= 1e-12:
                 break
             direction = _normalize_stagewise_direction(
@@ -1870,122 +1857,48 @@ def build_predictability_surrogate(problem, v_matrix, basis_dim, previous_step=N
 
 
 def run_direct_gain_joint_refinement(
-    problem,
-    v0,
-    max_iter,
-    basis_dim,
-    radius_init_scale,
-    radius_max_scale,
-    radius_min_scale,
-    solver_lr,
-    generator=None,
+    problem, v0, max_iter, basis_dim, radius_init_scale, radius_max_scale,
+    radius_min_scale, solver_lr, generator=None, inner_steps=5,
 ):
-    v_matrix = v0.clone()
-    if v_matrix.numel() == 0 or int(v_matrix.shape[1]) == 0:
-        baseline = problem.baseline["search"]
-        return {
-            "V": v_matrix,
-            "stats": {"W": list(problem.wyy), "Sigma": list(problem.sigma0), "k": 0},
-            "search_eval": baseline,
-            "accepted_steps": 0,
-            "total_candidate_evals": 0,
-            "trace": [],
-        }
+    """Algorithm 2. Freeze the covariance inside an outer iteration.
 
-    cur_stats = problem.estimate_augmented_stats(v_matrix=v_matrix, split_name="cov")
-    cur_eval = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=cur_stats, v_matrix=v_matrix)
-    total_candidate_evals = 1
-    delta = _radius_from_scale(radius_init_scale, v_matrix.shape[1])
-    delta_max = _radius_from_scale(radius_max_scale, v_matrix.shape[1])
-    delta_min = _radius_from_scale(radius_min_scale, v_matrix.shape[1])
-    previous_step = None
-    n_reject = 0
-    accepted_gains = []
-    accepted_steps = 0
-    trace_rows = []
-
-    for iter_idx in range(1, int(max(0, max_iter)) + 1):
-        if _should_stop(delta, delta_min, n_reject, accepted_gains):
+    Retain the legacy trust-region arguments for callers of the earlier API.
+    The QR retraction keeps the number of accepted columns fixed.
+    """
+    del basis_dim, radius_init_scale, radius_max_scale, radius_min_scale, generator
+    v = v0.detach().clone()
+    stats = problem.estimate_augmented_stats(v_matrix=v, split_name="cov")
+    evaluation = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=stats, v_matrix=v)
+    trace = []
+    accepted = 0
+    for outer in range(1, int(max_iter) + 1 if v.numel() else 1):
+        trial = v
+        for _ in range(inner_steps):
+            z = trial.detach().requires_grad_(True)
+            value = problem.direct_gain_objective(z, split_name="search", fixed_stats=stats)["G_emp"]
+            grad = _riemannian_gradient(z, value).detach()
+            norm = torch.linalg.vector_norm(grad)
+            if not torch.isfinite(norm):
+                raise FloatingPointError("Non-finite REGAIN-JR gradient")
+            if norm <= 1e-12:
+                break
+            trial = qr_retr(trial, float(solver_lr) * grad / norm)
+        trial_stats = problem.estimate_augmented_stats(v_matrix=trial, split_name="cov")
+        trial_eval = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=trial_stats, v_matrix=trial)
+        change = float(trial_eval["G_emp"] - evaluation["G_emp"])
+        trace.append(_trace_row_defaults(
+            phase="joint", used_math_sdpa=_forecaster_used_math_sdpa(problem),
+            iter=outer, act_gain=change, accepted=int(change > 0),
+            search_gain=float(evaluation["G_emp"]), k_effective=int(v.shape[1]),
+        ))
+        # A repeated step from the same point with this fixed step rule is identical.
+        if change <= 0:
             break
-
-        effective_basis_dim = min(int(max(1, basis_dim)), tangent_dimension(problem.n_bottom, v_matrix.shape[1]))
-        basis, surrogate, _, _ = build_direct_gain_surrogate(
-            problem=problem,
-            v_matrix=v_matrix,
-            fixed_stats=cur_stats,
-            basis_dim=effective_basis_dim,
-            previous_step=previous_step,
-            generator=generator,
-        )
-        if not basis:
-            break
-
-        alpha_star, pred_best = solve_surrogate_ball(
-            surrogate=surrogate,
-            dim=len(basis),
-            radius=delta,
-            device=v_matrix.device,
-            dtype=v_matrix.dtype,
-            lr=float(solver_lr),
-            generator=generator,
-        )
-        pred_zero = float(surrogate(torch.zeros((len(basis),), dtype=v_matrix.dtype, device=v_matrix.device)).item())
-        pred_gain = float(pred_best - pred_zero)
-        row = _trace_row_defaults(
-            phase="joint",
-            used_math_sdpa=_forecaster_used_math_sdpa(problem),
-            iter=int(iter_idx),
-            radius=float(delta),
-            pred_gain=float(pred_gain),
-            search_gain=float(cur_eval["G_emp"]),
-            k_effective=int(v_matrix.shape[1]),
-        )
-
-        if pred_gain <= 0.0:
-            delta *= 0.5
-            n_reject += 1
-            trace_rows.append(row)
-            continue
-
-        delta_v = combine_basis_step(basis, alpha_star)
-        v_trial = qr_retr(v_matrix, delta_v)
-        trial_stats = problem.estimate_augmented_stats(v_matrix=v_trial, split_name="cov")
-        trial_eval = problem.evaluate_candidate_with_fixed_stats("search", fixed_stats=trial_stats, v_matrix=v_trial)
-        total_candidate_evals += 1
-
-        act_gain = float(trial_eval["G_emp"] - cur_eval["G_emp"])
-        rho = act_gain / (pred_gain + 1e-12)
-        row["act_gain"] = float(act_gain)
-        row["rho"] = float(rho)
-
-        if act_gain > 0.0 and rho >= 0.1:
-            v_matrix = v_trial
-            cur_stats = trial_stats
-            cur_eval = trial_eval
-            previous_step = delta_v.detach().clone()
-            accepted_steps += 1
-            accepted_gains.append(act_gain)
-            n_reject = 0
-            row["accepted"] = 1
-            row["search_gain"] = float(cur_eval["G_emp"])
-        else:
-            n_reject += 1
-            row["accepted"] = 0
-
-        if rho < 0.25:
-            delta *= 0.5
-        elif rho > 0.75 and float(torch.norm(alpha_star).item()) > 0.8 * float(delta):
-            delta = min(2.0 * delta, delta_max)
-        trace_rows.append(row)
-
-    return {
-        "V": v_matrix,
-        "stats": cur_stats,
-        "search_eval": cur_eval,
-        "accepted_steps": int(accepted_steps),
-        "total_candidate_evals": int(total_candidate_evals),
-        "trace": trace_rows,
-    }
+        v, stats, evaluation = trial, trial_stats, trial_eval
+        accepted += 1
+    return {"V": v, "stats": stats, "search_eval": evaluation,
+            "accepted_steps": accepted, "total_candidate_evals": int(bool(v.numel())) + len(trace),
+            "trace": trace}
 
 
 def run_direct_gain_sweep(
@@ -2003,6 +1916,7 @@ def run_direct_gain_sweep(
     basis_dim=8,
     method_label="Regain",
     warm_start_per_k=None,
+    joint_inner_steps=5,
     val_block_count=1,
     val_block_min_positive_fraction=0.5,
     val_block_min_gain=0.0,
@@ -2141,6 +2055,7 @@ def run_direct_gain_sweep(
             radius_min_scale=radius_min_scale,
             solver_lr=stagewise_lr,
             generator=generator,
+            inner_steps=joint_inner_steps,
         )
         for row in joint_result["trace"]:
             row.update(
@@ -2175,6 +2090,8 @@ def run_direct_gain_sweep(
                 "k_cap": int(k_cap),
                 "k_effective": int(final_v.shape[1]),
                 "V": final_v,
+                "stats": final_stats,
+                "stagewise_val_gain": float(current_val_eval["G_emp"]),
                 "U": problem.d_inv_half @ final_v,
                 "search_eval": final_search_eval,
                 "val_eval": final_val_eval,
@@ -2192,8 +2109,10 @@ def run_direct_gain_sweep(
             f"accepted={int(stagewise_accepts + joint_result['accepted_steps'])}"
         )
 
-    selected = max(per_k_records, key=lambda item: item["val_eval"]["G_emp"])
-    selected["selected_on"] = "val_gain"
+    # Refinement never changes which stagewise budget won on the held-out split.
+    selected = dict(max(per_k_records, key=lambda item: item["stagewise_val_gain"]))
+    selected["selected_on"] = "stagewise_val_gain" if joint_max_iter else "val_gain"
+    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
     selected["trace"] = all_traces
     selected["per_k"] = per_k_records
     selected["runtime_s"] = float(time.time() - method_start)
@@ -2232,9 +2151,13 @@ def _run_predictability_stagewise_restart(
                 split_name="search",
                 create_graph=False,
             )["score"]
-            grad_r = _riemannian_gradient(v_var, objective, create_graph=False)
-            grad_dir = grad_r[:, -1:]
+            # Only the last column moves. Project onto the sphere orthogonal
+            # to all columns, including the already accepted directions.
+            grad_e = torch.autograd.grad(objective, v_var)[0][:, -1:]
+            grad_dir = grad_e - v_var @ (v_var.T @ grad_e)
             grad_norm = torch.norm(grad_dir)
+            if not torch.isfinite(grad_norm):
+                raise FloatingPointError("Non-finite stagewise gradient")
             if grad_norm <= 1e-12:
                 break
             direction = _normalize_stagewise_direction(
@@ -2520,7 +2443,8 @@ def run_predictability_sweep(
             }
         )
 
-    selected = max(per_k_records, key=lambda item: item["val_eval"]["G_emp"])
+    selected = dict(max(per_k_records, key=lambda item: item["val_eval"]["G_emp"]))
+    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
     selected["selected_on"] = "val_gain"
     selected["trace"] = all_traces
     selected["per_k"] = per_k_records
@@ -2620,7 +2544,7 @@ def build_local_surrogate(problem, v_matrix, cur_eval, delta, basis_dim, previou
             w_loc = spd_project(w_loc, _floor_from_trace(w_loc, w_loc.shape[0]))
             w_inv_h = torch.linalg.solve(w_loc, h_aug)
             precision = h_aug.T @ w_inv_h
-            sigma_loc = stable_spd_inverse(precision)
+            sigma_loc = gls_inverse(precision)
             total = total + torch.trace(problem.sqs_matrix @ (problem.sigma0[horizon_idx] - sigma_loc)) / float(problem.pred_len)
         return total
 
@@ -2679,10 +2603,16 @@ def run_flap_sweep(problem, k_values, pca_split="cov"):
         else:
             u_matrix = full_u[:, :k_effective].detach().clone()
             phi_matrix = full_phi[:k_effective, :].detach().clone()
-            fixed_stats = problem.estimate_flap_projection_stats(phi_matrix=phi_matrix, split_name="cov")
-            search_eval = problem.evaluate_flap_projection("search", fixed_stats=fixed_stats, phi_matrix=phi_matrix)
-            val_eval = problem.evaluate_flap_projection("val", fixed_stats=fixed_stats, phi_matrix=phi_matrix)
-            test_eval = problem.evaluate_flap_projection("test", fixed_stats=fixed_stats, phi_matrix=phi_matrix)
+            # Appendix B.3 maps the PCA span back through S, then normalizes
+            # it in the same whitened geometry as all other auxiliary methods.
+            whitened = torch.linalg.solve(problem.d_inv_half, u_matrix)
+            v_matrix = qr_retr(whitened, torch.zeros_like(whitened))
+            u_matrix = problem.d_inv_half @ v_matrix
+            fixed_stats = problem.estimate_augmented_stats(u_matrix=u_matrix, split_name="cov")
+            search_eval, val_eval, test_eval = (
+                problem.evaluate_candidate_with_fixed_stats(split, fixed_stats=fixed_stats, u_matrix=u_matrix)
+                for split in ("search", "val", "test")
+            )
             total_candidate_evals = 3
 
         per_k_records.append(
@@ -2691,7 +2621,7 @@ def run_flap_sweep(problem, k_values, pca_split="cov"):
                 "k": int(k_cap),
                 "k_cap": int(k_cap),
                 "k_effective": int(k_effective),
-                "V": None,
+                "V": v_matrix if u_matrix is not None else None,
                 "U": u_matrix,
                 "Phi": phi_matrix,
                 "search_eval": search_eval,
@@ -2726,7 +2656,8 @@ def run_flap_sweep(problem, k_values, pca_split="cov"):
             "runtime_s": float(time.time() - method_start),
         }
 
-    selected = max(per_k_records, key=lambda item: item["val_eval"]["G_emp"])
+    selected = dict(max(per_k_records, key=lambda item: item["val_eval"]["G_emp"]))
+    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
     selected["selected_on"] = "val_gain"
     selected["trace"] = []
     selected["per_k"] = per_k_records
@@ -2784,6 +2715,7 @@ def run_method_sweep(problem, method_name, k_values, restarts, max_iter, basis_d
             basis_dim=int(direct_gain_basis_dim),
             method_label="Regain-Stagewise" if method_token == "REGAINSTAGEWISE" else "Regain",
             warm_start_per_k=kwargs.get("direct_gain_warm_start_per_k"),
+            joint_inner_steps=int(kwargs.get("joint_inner_steps", 5)),
             val_block_count=int(kwargs.get("val_block_count", 1)),
             val_block_min_positive_fraction=float(kwargs.get("val_block_min_positive_fraction", 0.5)),
             val_block_min_gain=float(kwargs.get("val_block_min_gain", 0.0)),
@@ -2876,7 +2808,8 @@ def run_method_sweep(problem, method_name, k_values, restarts, max_iter, basis_d
             }
         )
 
-    selected = max(per_k_records, key=lambda item: item["val_eval"]["G_emp"])
+    selected = dict(max(per_k_records, key=lambda item: item["val_eval"]["G_emp"]))
+    selected["total_candidate_evals"] = sum(row["total_candidate_evals"] for row in per_k_records)
     selected["selected_on"] = "val_gain"
     selected["trace"] = all_traces
     selected["per_k"] = per_k_records

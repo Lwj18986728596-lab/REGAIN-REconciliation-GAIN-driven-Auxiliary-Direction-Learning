@@ -9,7 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from utils.visualization import plot_regain_diagnostic_figures
+from regain.visualization import plot_regain_diagnostic_figures
 
 
 def _parse_args():
@@ -18,8 +18,8 @@ def _parse_args():
     )
     parser.add_argument(
         "--results_dir",
-        default="outputs/tourism_chronos2",
-        help="Root directory containing combined diagnostics and per-seed panel outputs.",
+        default="outputs/paper",
+        help="Run directory created with --diagnostics.",
     )
     parser.add_argument(
         "--dataset",

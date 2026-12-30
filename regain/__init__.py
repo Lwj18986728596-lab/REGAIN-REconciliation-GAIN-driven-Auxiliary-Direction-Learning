@@ -1,8 +1,11 @@
 """Regain paper-code package."""
 
+from .api import RegainResult, fit_regain
 from .formulation import RegainProblem, SplitData
 
 __all__ = [
+    "fit_regain",
+    "RegainResult",
     "ExpRegain",
     "FrozenPredictorForecaster",
     "SyntheticAuxOracleForecaster",
