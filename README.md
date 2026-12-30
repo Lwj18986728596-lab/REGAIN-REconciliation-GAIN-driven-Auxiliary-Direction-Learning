@@ -1,6 +1,10 @@
 # REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning
 
-Weijia Li, Shun Hu and Yanfei Kang · *Statistical Analysis and Data Mining* 19(6), e70119 (2026) · [Paper](https://doi.org/10.1002/sam.70119)
+**Weijia Li** · **[Shun Hu](https://orcid.org/0009-0001-2109-2325)** · **[Yanfei Kang](https://orcid.org/0000-0001-8769-6650)**
+
+*Statistical Analysis and Data Mining* 19(6), e70119 (2026)
+
+[Paper](https://doi.org/10.1002/sam.70119) · [Lab Homepage](https://kllab.org/)
 
 REGAIN learns auxiliary linear measurements that are valuable after reconciliation, selecting directions by downstream target-weighted gain rather than by standalone predictability or fixed component structure.
 
