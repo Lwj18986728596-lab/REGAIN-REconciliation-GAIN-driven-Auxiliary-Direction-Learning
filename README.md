@@ -2,7 +2,42 @@
 
 Weijia Li, Shun Hu and Yanfei Kang · *Statistical Analysis and Data Mining* 19(6), e70119 (2026) · [Paper](https://doi.org/10.1002/sam.70119)
 
-REGAIN learns linear combinations of bottom-level time series. A frozen forecaster predicts these auxiliary series, and a generalized least squares (GLS) projection combines them with the original forecasts. The algorithm retains a direction when it improves the target-weighted loss on the selection split. REGAIN-JR jointly refines the accepted directions.
+REGAIN learns auxiliary linear measurements that are valuable after reconciliation, selecting directions by downstream target-weighted gain rather than by standalone predictability or fixed component structure.
+
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0%2Bcu128-ee4c2c)
+![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%20cu128-76b900)
+![Status](https://img.shields.io/badge/status-research%20code-lightgrey)
+
+## Introduction
+
+**REGAIN** is a paper-code repository for learning auxiliary linear
+measurements for forecast reconciliation. The central question is whether
+additional directions, forecast as extra series and then reconciled jointly
+with the original measurements, can improve the final target forecasts.
+
+Unlike component methods that select auxiliary series by variance explained or
+standalone forecastability, REGAIN scores directions by the gain they deliver
+after entering the reconciliation system. The experiments use frozen
+time-series foundation models as forecasting oracles, so the comparison focuses
+on measurement design rather than repeated forecaster retraining.
+
+## Why REGAIN?
+
+Forecast reconciliation typically starts from a measurement system that is already specified, then asks how base forecasts should be projected or combined within that system. REGAIN studies the complementary design problem: whether a small number of learned linear measurements can be added so that, after they are forecast and included in an augmented GLS reconciliation solve, the final forecasts on the original targets improve.
+
+The central point is that auxiliary usefulness is a downstream property. A series with high variance or good standalone predictability may still be nearly redundant with the original forecast errors, while a less obvious direction can be valuable if it carries complementary information about unresolved target-relevant uncertainty and can be forecast with sufficiently low effective noise.
+
+REGAIN therefore evaluates candidate directions by empirical direct gain: the target-weighted loss reduction of the final reconciled forecasts relative to the no-auxiliary comparator. The frozen-oracle design uses a shared forecasting oracle without repeated forecaster adaptation, helping isolate the effect of auxiliary measurement design.
+
+## Features
+
+- Gain-driven auxiliary direction learning for arbitrary multivariate time series, with hierarchical and grouped forecasting as structured special cases.
+- Stagewise REGAIN direction discovery with held-out marginal-gain screening.
+- Optional REGAIN-JR local joint refinement after the stagewise solution.
+- Baselines including no-auxiliary comparators, natural-only/MinT reconciliation for hierarchical settings, FLAP-style principal components, random directions, and predictability-based auxiliary selection.
+- Frozen-oracle evaluation with Chronos-2 and TimesFM 2.5.
+- Multi-seed experiment scripts for Tourism and BeijingMultisite PM2.5.
 
 [Use the package](#use-the-package) · [Reproduce the experiments](#reproduce-the-experiments) · [Check the data](data/README.md) · [Run tests](#run-tests)
 
