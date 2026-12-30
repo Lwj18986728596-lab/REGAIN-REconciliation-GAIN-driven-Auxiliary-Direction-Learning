@@ -182,6 +182,8 @@ If you use REGAIN in your research, please cite the [published article](https://
 
 ## License
 
+The original REGAIN source code is available under the [MIT License](LICENSE).
+
 The [Beijing Multi-Site Air Quality dataset](https://doi.org/10.24432/C5RK5G) by S. Chen (2017), distributed by the UCI Machine Learning Repository, is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The daily PM2.5 table is derived from the hourly station observations as described in the [data notes](data/README.md).
 
 The Australian Tourism data and third-party model weights remain subject to their providers' terms.

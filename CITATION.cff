@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "Please cite the journal article below when using REGAIN."
 title: "REGAIN: REconciliation GAIN-Driven Auxiliary Direction Learning"
 type: software
+license: MIT
 authors:
   - family-names: Li
     given-names: Weijia
