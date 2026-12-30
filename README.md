@@ -7,7 +7,7 @@ REGAIN learns auxiliary linear measurements that are valuable after reconciliati
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0%2Bcu128-ee4c2c)
 ![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%20cu128-76b900)
-[![CPU tests](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml)
+![Status](https://img.shields.io/badge/status-research%20code-lightgrey)
 
 [Repository structure](#repository-structure) · [Experiments](#reproduce-the-experiments) · [Data](data/README.md) · [Tests](#run-tests) · [Citation](#citation) · [License](#license)
 
@@ -193,7 +193,7 @@ PYTHON_BIN=.venv-timesfm/bin/python SEED=39 bash scripts/plot_beijing_pm25_direc
 
 ## Run tests
 
-[GitHub Actions](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml) runs the [test suite](tests/) on CPU for both backends. The adapter tests use small, randomly initialized models and require no pretrained weights. Each environment skips the other backend's adapter test.
+The adapter tests use small, randomly initialized models and require no pretrained weights. Each environment skips the other backend's adapter test.
 
 ```bash
 .venv-chronos/bin/python -m unittest discover -s tests -v
