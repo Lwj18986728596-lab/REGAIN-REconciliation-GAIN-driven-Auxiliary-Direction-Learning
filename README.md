@@ -7,9 +7,9 @@ REGAIN learns auxiliary linear measurements that are valuable after reconciliati
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0%2Bcu128-ee4c2c)
 ![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%20cu128-76b900)
-![Status](https://img.shields.io/badge/status-research%20code-lightgrey)
+[![CPU tests](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml)
 
-[Experiments](#reproduce-the-experiments) · [Data](data/README.md) · [Python API](regain/api.py) · [Tests](#run-tests) · [Citation](#citation) · [License](#license)
+[Repository structure](#repository-structure) · [Experiments](#reproduce-the-experiments) · [Data](data/README.md) · [Tests](#run-tests) · [Citation](#citation) · [License](#license)
 
 ## Introduction
 
@@ -45,9 +45,21 @@ REGAIN therefore evaluates candidate directions by empirical direct gain: the ta
 - Frozen-oracle evaluation with Chronos-2 and TimesFM 2.5.
 - Multi-seed experiment scripts for Tourism and BeijingMultisite PM2.5.
 
+## Repository structure
+
+| Task | Where to look |
+|---|---|
+| Use REGAIN in Python | [`fit_regain` and `RegainResult`](regain/api.py) |
+| Follow the method | [Gain, stagewise search and joint refinement](regain/formulation.py) · [Geometry](regain/geometry.py) · [Baselines](regain/baselines.py) |
+| Inspect the experiments | [Paper settings](regain/paper.toml) · [Model adapters](regain/predictors.py) · [Experiment logic](regain/experiment.py) |
+| Check the data | [Datasets and provenance](data/README.md) · [Beijing daily aggregation](data_processing/prepare_beijingmultisite_pm25_daily.py) |
+| Run and summarize experiments | [Single run](run_regain.py) · [Experiment launcher](scripts/reproduce.py) · [Table generation](scripts/aggregate_paper.py) |
+
 ## Reproduce the experiments
 
-Tables 2 and 3 cover two datasets, three forecasting settings and six seeds (39–44). Each of the 36 runs evaluates direction budgets of 1, 2, 4, 6 and 8. The [experiment configuration](regain/paper.toml) specifies the checkpoints, search settings and splits.
+### Data and settings
+
+Both [datasets](data/README.md) are included. The experiments in Tables 2 and 3 cover three forecasting settings and six seeds (39–44) per dataset. Each of the 36 runs evaluates direction budgets of 1, 2, 4, 6 and 8.
 
 The last four columns count rolling forecast origins. Gain is measured against BASE for Beijing and MinT for Tourism. Tourism also reports unreconciled BASE.
 
@@ -66,9 +78,14 @@ The last four columns count rolling forecast origins. Gain is measured against B
 
 The single-run CLI uses `RegainStagewise` for **REGAIN** and `Regain` for **REGAIN-JR**. For custom settings, run `python run_regain.py --help` in an experiment environment.
 
-### Environment
+### Installation
 
-Run the commands below in Bash from the repository root. The [data](data/README.md) are included. The first model run needs access to Hugging Face or a local copy of each checkpoint.
+```bash
+git clone https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning.git REGAIN
+cd REGAIN
+```
+
+Run the remaining commands in Bash from the repository root. The first model run needs access to Hugging Face or a local copy of each checkpoint.
 
 | Frozen forecaster | Forecast mode | Environment |
 |---|---|---|
@@ -91,7 +108,15 @@ for env in .venv-chronos .venv-timesfm; do
 done
 ```
 
-### Run the experiments
+### Experiment scripts
+
+Choose one of the following scripts to run a specific dataset or the full grid. Each accepts the [launcher](scripts/reproduce.py) flags. Set `PYTHON_EXE=python3.11` if your default `python3` is older than 3.11.
+
+| Scope | Script | Jobs |
+|---|---|---:|
+| Table 2 · Beijing PM2.5 | [`run_beijingmultisite_multiseed.sh`](scripts/run_beijingmultisite_multiseed.sh) | 18 |
+| Table 3 · Tourism | [`run_tourism_multiseed.sh`](scripts/run_tourism_multiseed.sh) | 18 |
+| Both tables | [`run_all_paper_experiments.sh`](scripts/run_all_paper_experiments.sh) | 36 |
 
 **Preview the 36 jobs.** This command requires only Python 3.11+ and loads no checkpoints.
 
@@ -108,7 +133,7 @@ python3.11 scripts/reproduce.py --smoke --output outputs/smoke
 **Run the full grid.** This is the computationally expensive step. To use two GPUs, append `--gpus 0 1`.
 
 ```bash
-python3.11 scripts/reproduce.py --output outputs/paper
+PYTHON_EXE=python3.11 bash scripts/run_all_paper_experiments.sh --output outputs/paper
 ```
 
 <details>
@@ -129,13 +154,11 @@ python3.11 scripts/reproduce.py --local-files-only --chronos-model /path/to/chro
 python3.11 scripts/reproduce.py --output outputs/paper --resume
 ```
 
-The three `scripts/run_*.sh` wrappers accept the same flags. Set `PYTHON_EXE` if the default `python3` is older than 3.11.
-
 </details>
 
 ### Results
 
-The launcher saves directions, logs and search traces in each run directory. It writes the following summaries to the output directory. The [aggregation script](scripts/aggregate_paper.py) uses only jobs listed in that run's manifest.
+The launcher saves directions, logs and search traces for each job. It writes the files below to the output directory. The [aggregation script](scripts/aggregate_paper.py) uses only jobs listed in that run's manifest.
 
 | File | Contents |
 |---|---|
@@ -170,7 +193,7 @@ PYTHON_BIN=.venv-timesfm/bin/python SEED=39 bash scripts/plot_beijing_pm25_direc
 
 ## Run tests
 
-The tests use small, randomly initialized models and require no pretrained weights. Each environment skips the other backend's adapter test.
+[GitHub Actions](https://github.com/Lwj18986728596-lab/REGAIN-REconciliation-GAIN-driven-Auxiliary-Direction-Learning/actions/workflows/tests.yml) runs the [test suite](tests/) on CPU for both backends. The adapter tests use small, randomly initialized models and require no pretrained weights. Each environment skips the other backend's adapter test.
 
 ```bash
 .venv-chronos/bin/python -m unittest discover -s tests -v
